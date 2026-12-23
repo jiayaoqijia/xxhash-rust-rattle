@@ -1,0 +1,338 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The goals of the streaming hashers
+
+from RattleGenerated.Prelude use ThisTarget
+mod Hashing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.xxhash_rust.crate.needs use
+    stream-consume-loop-s-preserved-goal, stream-impl-Xxh3-digest-returns-goal, stream-impl-Xxh3-digest128-returns-goal,
+    stream-impl-Xxh3-last_acc-returns-goal, stream-impl-Xxh3-reset-returns-goal,
+    stream-impl-Xxh3-update-loop-k-preserved-goal, stream-impl-Xxh3-update-returns-goal,
+    stream-impl-Xxh3-update-returns-then-len-kept-goal, stream-impl-Xxh3-with_custom_ops-returns-goal
+from Rattle.xxhash_rust.crate.proofs.Hashers use
+    Holds, all-kept, cond-no, cond-yes, empty-of, filled, fresh, holds, kept-long, kept-short, last-few, last-many,
+    drop-zero, pasted-all, total-is, view
+from Rattle.xxhash_rust.crate.proofs.Loops use iter-snoc
+from Rattle.xxhash_rust.crate.proofs.Streaming use run-more
+from Rattle.xxhash_rust.specs use
+    Run, accumulate, default_secret, final_merge, iter, long_acc, mul64, not64, prime64_1, prime64_2, round_scramble,
+    run, run_step, to128, xxh3_128_core, xxh3_64_core
+from Rattle.xxhash_rust.specs.Stream use holding, stream_acc, taken
+from native.Bool use eqb, ltb
+from native.List use drop, length, length-append, length-drop, length-take_of_le, replicate, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev mk : List ℕ → ℕ → Run
+mk a m = record { acc = a; n = m }
+
+-- ---- A run of stripes
+
+run-next : (bytes : List ℕ) (at : ℕ) (secret : List ℕ) (s n : ℕ) (acc a2 acc2 : List ℕ) (n2 : ℕ) (r0 : Run)
+    → mk acc n ≡ run bytes at secret s r0
+    → a2 ≡ accumulate bytes (at + 64 * s) secret (8 * n) acc
+    → ((n + 1 ≡ 16) × (acc2 ≡ round_scramble secret a2) × (n2 ≡ 0)) ⊎ ((n + 1 ≡ 16 → ⊥) × (acc2 ≡ a2) × (n2 ≡ n + 1))
+    → mk acc2 n2 ≡ run bytes at secret (s + 1) r0
+run-next bytes at secret s n acc a2 acc2 n2 r0 inv is_a2 ways =
+    let step : run_step bytes at secret s (mk acc n) ≡ mk acc2 n2 =
+      elim ways [
+        | inl hit ↦
+          cond-yes (eqb (n + 1) 16) (mk (round_scramble secret (accumulate bytes (at + 64 * s) secret (8 * n) acc)) 0)
+            (mk (accumulate bytes (at + 64 * s) secret (8 * n) acc) (n + 1)) (grind only (hit.0))
+          ∙ ap₂ (λ a m. mk (round_scramble secret a) m) (sym is_a2) (sym hit.2)
+          ∙ ap (λ a. mk a n2) (sym hit.1)
+        | inr miss ↦
+          cond-no (eqb (n + 1) 16) (mk (round_scramble secret (accumulate bytes (at + 64 * s) secret (8 * n) acc)) 0)
+            (mk (accumulate bytes (at + 64 * s) secret (8 * n) acc) (n + 1)) (grind only (miss.0))
+          ∙ ap₂ mk (sym is_a2 ∙ sym miss.1) (sym miss.2)
+      ] in
+    sym step
+    ∙ ap (λ r. run_step bytes at secret s r) inv
+    ∙ ap (λ i. run_step bytes at secret i (run bytes at secret s r0)) {x = s} {y = 0 + s} (omega only)
+    ∙ sym (iter-snoc (run_step bytes at secret) 0 s r0)
+    ∙ ap (λ c. run bytes at secret c r0) {x = suc s} {y = s + 1} (omega only)
+
+pub stream-consume-loop-s-preserved {𝓁} : stream-consume-loop-s-preserved-goal {𝓁}
+stream-consume-loop-s-preserved known =
+    let inv = known.loop-s.invariant in
+    let n = known.loop-s.n in
+    let joined = known.if-n-eq16 in
+    let ways : ((n + 1 ≡ 16) × (joined.acc ≡ round_scramble known.args.secret.now known.accumulate-acc.result) × (joined.n ≡ 0))
+        ⊎ ((n + 1 ≡ 16 → ⊥) × (joined.acc ≡ known.accumulate-acc.result) × (joined.n ≡ n + 1)) =
+      elim joined.branch [
+        | inl way ↦ inl (omega only (known.n.is, way.if-n-eq16.is), way.acc-is ∙ way.scramble-acc.ensures.value, way.n-is)
+        | inr way ↦ inr (λ e. way.if-n-eq16.is (omega only (known.n.is, e)), way.acc-is, way.n-is ∙ known.n.is)
+      ] in
+    ( omega only (known.s.is, known.loop-s-test.is),
+      elim ways [ inl hit ↦ omega only (hit.2) | inr miss ↦ omega only (miss.0, miss.2, inv.1) ],
+      run-next known.args.bytes.now known.args.at known.args.secret.now known.loop-s.s n known.loop-s.acc
+        known.accumulate-acc.result joined.acc joined.n (mk known.args.acc known.args.stripes) inv.2
+        known.accumulate-acc.ensures.value ways
+      ∙ ap (λ c. run known.args.bytes.now known.args.at known.args.secret.now c (mk known.args.acc known.args.stripes))
+          (sym known.s.is) )
+
+-- ---- New hashers
+
+pub stream-impl-Xxh3-with_custom_ops-returns {𝓁} : stream-impl-Xxh3-with_custom_ops-returns-goal {𝓁}
+stream-impl-Xxh3-with_custom_ops-returns known =
+    fresh known.args.secret known.args.seed known.from_array.result (replicate 256 0) known.from_array.ensures.value
+
+pub stream-impl-Xxh3-reset-returns {𝓁} : stream-impl-Xxh3-reset-returns-goal {𝓁}
+stream-impl-Xxh3-reset-returns known secret seen seed is =
+    let self = known.fields_of-self in
+    let got = holds secret seed seen self.acc self.secret self.buffer self.kept self.before self.stripes self.total self.seed
+      known.ranges-fields_of-self.self-buffer-length known.invariant_of-self.fits.0 (sym self.is ∙ is) in
+    known.end-self
+    ∙ ap₂ (λ s d. view known.from_array-acc.result s self.buffer 0 (replicate 64 0) 0 0 d) got.1 got.2
+    ∙ fresh secret seed known.from_array-acc.result self.buffer known.from_array-acc.ensures.value
+
+-- ---- Updates
+
+pub stream-impl-Xxh3-update-returns-then-len-kept {𝓁} : stream-impl-Xxh3-update-returns-then-len-kept-goal {𝓁}
+stream-impl-Xxh3-update-returns-then-len-kept known secret seen seed is =
+    let self = known.fields_of-self in
+    let piece = known.args.input.now in
+    let fits : self.kept ≤ 256 = known.invariant_of-self.fits.0 in
+    let room = known.ranges-fields_of-self.self-buffer-length in
+    let got = holds secret seed seen self.acc self.secret self.buffer self.kept self.before self.stripes self.total self.seed
+      room fits (sym self.is ∙ is) in
+    known.end-self
+    ∙ ap (λ m. view self.acc self.secret known.borrow-put.new (self.kept + m) self.before self.stripes
+        known.wrapping_add-total.result self.seed) known.len-then-len-kept.ensures.value
+    ∙ ap₂ (λ s d. view self.acc s known.borrow-put.new (self.kept + length piece) self.before self.stripes
+        known.wrapping_add-total.result d) got.1 got.2
+    ∙ kept-short secret seed seen self.acc self.buffer known.borrow-put.new self.before piece self.kept self.stripes self.total
+        known.wrapping_add-total.result room got.0
+        (omega only (known.if-len-kept.is, known.len-2.ensures.value, fits)) known.put.ensures.value
+        (grind only (known.wrapping_add-total.ensures.value, known.len.ensures.value))
+
+pub stream-impl-Xxh3-update-loop-k-preserved {𝓁} : stream-impl-Xxh3-update-loop-k-preserved-goal {𝓁}
+stream-impl-Xxh3-update-loop-k-preserved known =
+    let inv = known.loop-k.invariant in
+    let r0 = mk known.if-kept-ne0.self-acc known.if-kept-ne0.self-stripes in
+    ( omega only (known.k.is, known.loop-k-test.is), known.consume-a.ensures.below, inv.2,
+      known.consume-a.ensures.value
+      ∙ run-more known.if-kept-ne0.rest.now known.fields_of-self.secret known.loop-k.k r0
+          (mk known.loop-k.acc known.loop-k.stripes) inv.3
+      ∙ ap (λ m. run known.if-kept-ne0.rest.now 0 known.fields_of-self.secret (4 * m) r0) (sym known.k.is) )
+
+pub stream-impl-Xxh3-update-returns {𝓁} : stream-impl-Xxh3-update-returns-goal {𝓁}
+stream-impl-Xxh3-update-returns known secret seen seed is =
+    let self = known.fields_of-self in
+    let piece = known.args.input.now in
+    let all = seen ++ piece in
+    let fits : self.kept ≤ 256 = known.invariant_of-self.fits.0 in
+    let room = known.ranges-fields_of-self.self-buffer-length in
+    let room2 = known.ranges-fields_of-self.self-before-length in
+    let got = holds secret seed seen self.acc self.secret self.buffer self.kept self.before self.stripes self.total self.seed
+      room fits (sym self.is ∙ is) in
+    let held = got.0 in
+    let n = taken seen in
+    let size : length all ≡ length seen + length piece = length-append seen piece in
+    let long : 256 - self.kept < length piece = omega only (known.if-len-kept.is, known.len-2.ensures.value) in
+    let big : 256 < length all = omega only (size, held.size, long, fits) in
+    let joined = known.if-kept-ne0 in
+    let rest = joined.rest.now in
+    let chunks = known.chunks.result in
+    let inv = known.loop-k.invariant in
+    let k_is : known.loop-k.k ≡ chunks = omega only (inv.0, known.loop-k-test.is) in
+    let secret_is : self.secret ≡ secret = got.1 in
+    let is_run : mk known.loop-k.acc known.loop-k.stripes ≡ run rest 0 secret (4 * chunks) (mk joined.self-acc joined.self-stripes) =
+      inv.3 ∙ ap₂ (λ s m. run rest 0 s (4 * m) (mk joined.self-acc joined.self-stripes)) secret_is k_is in
+    let is_chunks : chunks ≡ (length rest - 1) / 256 =
+      known.chunks.is ∙ ap (λ m. (m - 1) / 256) known.len-3.ensures.value in
+    let after = known.if-chunks-ne0 in
+    let same_before : chunks ≡ 0 → after.self-before ≡ joined.self-before =
+      λ none. elim after.branch [
+        | inl way ↦ absurd (way.if-chunks-ne0.is none)
+        | inr way ↦ way.self-before-is
+      ] in
+    let new_before : 0 < chunks → after.self-before ≡ take 64 (drop (256 * chunks - 64) rest) =
+      λ some. elim after.branch [
+        | inl way ↦
+          let s = way.split_at-then-chunks-ne0-2.result.0.now in
+          let is_s : s ≡ take 64 (drop (256 * chunks - 64) rest) =
+            way.split_at-then-chunks-ne0-2.ensures.front
+            ∙ ap (take 64) way.split_at-then-chunks-ne0.ensures.rest in
+          let s_size : length s ≡ 64 =
+            ap length is_s ∙ length-take_of_le 64 (drop (256 * chunks - 64) rest)
+              (omega only (length-drop (256 * chunks - 64) rest, is_chunks, some)) in
+          way.self-before-is ∙ way.put-then-chunks-ne0.ensures.value
+          ∙ pasted-all joined.self-before s (s_size ∙ sym known.ranges-if-kept-ne0.self-before-length)
+          ∙ is_s
+        | inr way ↦ absurd (omega only (way.if-chunks-ne0.is, some))
+      ] in
+    let start : (base : ℕ) × (rest ≡ drop (256 * base) all) × (256 * base < length all)
+        × (joined.self-acc ≡ stream_acc all secret (4 * base)) × (joined.self-stripes ≡ 4 * base % 16)
+        × (0 < base → joined.self-before ≡ take 64 (drop (256 * base - 64) all)) =
+      elim joined.branch [
+        | inl way ↦
+          let first = way.split_at-first.result.0.now in
+          let is_rest : rest ≡ drop (256 - self.kept) piece =
+            ap (λ r. r.now) way.rest-is ∙ way.split_at-first.ensures.rest in
+          let is_run1 : mk joined.self-acc joined.self-stripes
+              ≡ run way.borrow-put-then-kept-ne0.new 0 secret 4 (mk self.acc self.stripes) =
+            ap₂ mk way.self-acc-is way.self-stripes-is ∙ way.consume-acc.ensures.value
+            ∙ ap (λ s. run way.borrow-put-then-kept-ne0.new 0 s 4 (mk self.acc self.stripes)) secret_is in
+          let is_before1 : joined.self-before ≡ take 0 self.before ++ (drop 192 way.borrow-put-then-kept-ne0.new
+              ++ drop (0 + length (drop 192 way.borrow-put-then-kept-ne0.new)) self.before) =
+            way.self-before-is ∙ way.put-then-kept-ne0-2.ensures.value
+            ∙ ap (λ s. take 0 self.before ++ (s ++ drop (0 + length s) self.before)) way.split_at.ensures.rest in
+          let f = filled secret seed seen self.acc self.buffer self.before piece first rest way.borrow-put-then-kept-ne0.new
+            joined.self-acc joined.self-before self.kept self.stripes self.total joined.self-stripes room room2 held
+            (omega only (way.if-kept-ne0.is)) fits way.split_at-first.ensures.front is_rest long
+            way.put-then-kept-ne0.ensures.value is_run1 is_before1 in
+          (n + 1, f.0, f.1, f.2, f.3, λ _. f.4)
+        | inr way ↦
+          let empty : length seen ≡ 0 = omega only (held.size, way.if-kept-ne0.is) in
+          let none : seen ≡ [] = empty-of seen empty in
+          let zero_n : n ≡ 0 = omega only (empty) in
+          let is_all : piece ≡ all = ap (λ l. l ++ piece) (sym none) in
+          ( 0,
+            ap (λ r. r.now) way.rest-is ∙ is_all ∙ sym (drop-zero all),
+            omega only (big),
+            way.self-acc-is ∙ held.acc_is ∙ ap (λ t. stream_acc seen secret (4 * t)) zero_n,
+            way.self-stripes-is ∙ held.stripes_is ∙ omega only (zero_n),
+            λ wrong. absurd (omega only (wrong)) )
+      ] in
+    let tail = known.split_at-tail.result.1.now in
+    known.end-self
+    ∙ ap (λ m. view known.loop-k.acc self.secret known.borrow-put-2.new m after.self-before known.loop-k.stripes
+        known.wrapping_add-total.result self.seed) known.len-kept.ensures.value
+    ∙ ap₂ (λ s d. view known.loop-k.acc s known.borrow-put-2.new (length tail) after.self-before known.loop-k.stripes
+        known.wrapping_add-total.result d) secret_is got.2
+    ∙ kept-long secret seed all rest joined.self-acc known.loop-k.acc joined.self-before after.self-before tail
+        joined.self-buffer known.borrow-put-2.new start.0 joined.self-stripes known.loop-k.stripes chunks
+        known.wrapping_add-total.result big start.2 start.1 start.3 start.4 start.5 is_chunks is_run same_before new_before
+        known.split_at-tail.ensures.rest known.put-2.ensures.value
+        (grind only (known.wrapping_add-total.ensures.value, known.len.ensures.value, held.total_is, size))
+
+-- ---- Digests
+
+pub stream-impl-Xxh3-last_acc-returns {𝓁} : stream-impl-Xxh3-last_acc-returns-goal {𝓁}
+stream-impl-Xxh3-last_acc-returns known secret seen seed is big =
+    let self = known.fields_of-self in
+    let fits : self.kept ≤ 256 = known.invariant_of-self.fits.0 in
+    let room = known.ranges-fields_of-self.self-buffer-length in
+    let room2 = known.ranges-fields_of-self.self-before-length in
+    let size = known.ranges-fields_of-self.self-secret-length in
+    let got = holds secret seed seen self.acc self.secret self.buffer self.kept self.before self.stripes self.total self.seed
+      room fits (sym self.is ∙ is) in
+    let held = got.0 in
+    let secret_is : self.secret ≡ secret = got.1 in
+    let size2 : length secret ≡ 192 = ap length (sym secret_is) ∙ size in
+    elim known.if-kept-ge64.branch [
+      | inl way ↦
+        way.value-is ∙ way.accumulate.ensures.value
+        ∙ ap (λ s. accumulate self.buffer (self.kept - 64) s 121 way.consume-acc.result.0) secret_is
+        ∙ last-many secret seen self.acc self.buffer self.before way.consume-acc.result.0 seed self.kept self.stripes
+            self.total way.consume-acc.result.1 size2 room fits held big way.if-kept-ge64.is
+            (way.consume-acc.ensures.value
+              ∙ ap (λ s. run self.buffer 0 s ((self.kept - 1) / 64) (mk self.acc self.stripes)) secret_is)
+      | inr way ↦
+        way.value-is ∙ way.accumulate-else-kept-ge64.ensures.value
+        ∙ ap (λ s. accumulate way.borrow-put-else-kept-ge64.new 0 s 121 self.acc) secret_is
+        ∙ last-few secret seen self.acc self.buffer self.before way.borrow-put.new way.borrow-put-else-kept-ge64.new seed
+            self.kept self.stripes self.total size2 room room2 fits held big way.if-kept-ge64.is
+            (way.put.ensures.value
+              ∙ ap (λ s. take 0 (replicate 64 0) ++ (s ++ drop (0 + length s) (replicate 64 0))) way.split_at.ensures.rest)
+            (way.put-else-kept-ge64.ensures.value
+              ∙ ap (λ s. take (64 - self.kept) way.borrow-put.new ++ (s ++ drop (64 - self.kept + length s) way.borrow-put.new))
+                  way.split_at-else-kept-ge64.ensures.front)
+    ]
+
+pub stream-impl-Xxh3-digest-returns {𝓁} : stream-impl-Xxh3-digest-returns-goal {𝓁}
+stream-impl-Xxh3-digest-returns known secret seen seed is small =
+    let self = known.fields_of-self in
+    let fits : self.kept ≤ 256 = known.invariant_of-self.fits.0 in
+    let room = known.ranges-fields_of-self.self-buffer-length in
+    let got = holds secret seed seen self.acc self.secret self.buffer self.kept self.before self.stripes self.total self.seed
+      room fits (sym self.is ∙ is) in
+    let held = got.0 in
+    let total : self.total ≡ length seen =
+      total-is secret seed seen self.acc self.buffer self.kept self.before self.stripes self.total held small in
+    let now_is : known.args.self.now ≡ holding secret seed seen = self.is ∙ sym self.is ∙ is in
+    elim known.if-total-gt240.branch [
+      | inl way ↦
+        let more : 240 < length seen = omega only (total, way.if-total-gt240.is) in
+        way.value-is ∙ way.final_merge.ensures.value
+        ∙ ap₂ (λ a s. final_merge a s way.wrapping_mul.result 11)
+            (way.last_acc.ensures.value secret seen seed now_is more) got.1
+        ∙ ap (λ i. final_merge (long_acc seen secret) secret i 11)
+            (grind only (way.wrapping_mul.ensures.value, total))
+        ∙ sym (cond-yes (ltb 240 (length seen)) _ _ (grind only (more)))
+      | inr way ↦
+        let short : length seen ≤ 240 = omega only (total, way.if-total-gt240.is) in
+        let kept_all : take self.kept self.buffer ≡ seen =
+          all-kept secret seed seen self.acc self.buffer self.kept self.before self.stripes self.total held
+            (omega only (short)) in
+        way.value-is
+        ∙ elim way.if-seed-gt0.branch [
+          | inl way2 ↦
+            way2.value-is ∙ way2.xxh3_64_core.ensures.value
+            ∙ ap₂ (λ l d. xxh3_64_core l default_secret d)
+                (way2.split_at.ensures.front ∙ kept_all) got.2
+            ∙ sym (cond-yes (ltb 0 seed) _ _ (grind only (got.2, way2.if-seed-gt0.is)))
+          | inr way2 ↦
+            way2.value-is ∙ way2.xxh3_64_core-else-seed-gt0.ensures.value
+            ∙ ap₂ (λ l s. xxh3_64_core l s self.seed) (way2.split_at-else-seed-gt0.ensures.front ∙ kept_all) got.1
+            ∙ ap (xxh3_64_core seen secret) got.2
+            ∙ sym (cond-no (ltb 0 seed) _ _ (grind only (got.2, way2.if-seed-gt0.is)))
+        ]
+        ∙ sym (cond-no (ltb 240 (length seen)) _ _ (grind only (short)))
+    ]
+
+pub stream-impl-Xxh3-digest128-returns {𝓁} : stream-impl-Xxh3-digest128-returns-goal {𝓁}
+stream-impl-Xxh3-digest128-returns known secret seen seed is small =
+    let self = known.fields_of-self in
+    let fits : self.kept ≤ 256 = known.invariant_of-self.fits.0 in
+    let room = known.ranges-fields_of-self.self-buffer-length in
+    let got = holds secret seed seen self.acc self.secret self.buffer self.kept self.before self.stripes self.total self.seed
+      room fits (sym self.is ∙ is) in
+    let held = got.0 in
+    let size2 : length secret ≡ 192 = ap length (sym got.1) ∙ known.ranges-fields_of-self.self-secret-length in
+    let total : self.total ≡ length seen =
+      total-is secret seed seen self.acc self.buffer self.kept self.before self.stripes self.total held small in
+    let now_is : known.args.self.now ≡ holding secret seed seen = self.is ∙ sym self.is ∙ is in
+    elim known.if-total-gt240.branch [
+      | inl way ↦
+        let more : 240 < length seen = omega only (total, way.if-total-gt240.is) in
+        let acc = long_acc seen secret in
+        let acc_is : way.last_acc-acc.result ≡ acc = way.last_acc-acc.ensures.value secret seen seed now_is more in
+        let low : way.final_merge.result ≡ final_merge acc secret (mul64 (length seen) prime64_1) 11 =
+          way.final_merge.ensures.value
+          ∙ ap₂ (λ a s. final_merge a s way.wrapping_mul.result 11) acc_is got.1
+          ∙ ap (λ i. final_merge acc secret i 11) (grind only (way.wrapping_mul.ensures.value, total)) in
+        let high : way.final_merge-then-total-gt240.result
+            ≡ final_merge acc secret (not64 (mul64 (length seen) prime64_2)) (length secret - 75) =
+          way.final_merge-then-total-gt240.ensures.value
+          ∙ ap₂ (λ a s. final_merge a s (2 ^ 64 - 1 - way.wrapping_mul-then-total-gt240.result) 117) acc_is got.1
+          ∙ ap (λ i. final_merge acc secret i 117) (grind only (way.wrapping_mul-then-total-gt240.ensures.value, total))
+          ∙ ap (λ o. final_merge acc secret (not64 (mul64 (length seen) prime64_2)) o)
+              {x = 117} {y = length secret - 75} (omega only (size2)) in
+        way.value-is ∙ way.to128.ensures.value ∙ ap₂ to128 low high
+        ∙ sym (cond-yes (ltb 240 (length seen)) _ _ (grind only (more)))
+      | inr way ↦
+        let short : length seen ≤ 240 = omega only (total, way.if-total-gt240.is) in
+        let kept_all : take self.kept self.buffer ≡ seen =
+          all-kept secret seed seen self.acc self.buffer self.kept self.before self.stripes self.total held
+            (omega only (short)) in
+        way.value-is
+        ∙ elim way.if-seed-gt0.branch [
+          | inl way2 ↦
+            way2.value-is ∙ way2.xxh3_128_core.ensures.value
+            ∙ ap₂ (λ l d. xxh3_128_core l default_secret d) (way2.split_at.ensures.front ∙ kept_all) got.2
+            ∙ sym (cond-yes (ltb 0 seed) _ _ (grind only (got.2, way2.if-seed-gt0.is)))
+          | inr way2 ↦
+            way2.value-is ∙ way2.xxh3_128_core-else-seed-gt0.ensures.value
+            ∙ ap₂ (λ l s. xxh3_128_core l s self.seed) (way2.split_at-else-seed-gt0.ensures.front ∙ kept_all) got.1
+            ∙ ap (xxh3_128_core seen secret) got.2
+            ∙ sym (cond-no (ltb 0 seed) _ _ (grind only (got.2, way2.if-seed-gt0.is)))
+        ]
+        ∙ sym (cond-no (ltb 240 (length seen)) _ _ (grind only (short)))
+    ]

@@ -1,0 +1,424 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- XXH3-64 and XXH3-128, as the xxHash specification (doc/xxhash_spec.md, version 0.2.0) defines them. Each
+-- definition follows a section of that document, in its order: the constants, the seed and the secret, the
+-- avalanches, the inputs of 0 to 16 bytes, of 17 to 240 bytes, and the inputs above 240 bytes. Numbers are 64-bit
+-- words written as naturals: `add64` is the C `+` on `u64`, and so on. Bytes are read in little-endian order.
+
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_big_endian, of_little_endian, rotate_left
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, set, take
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- Operations on words
+
+abbrev pub add64 : ℕ → ℕ → ℕ
+add64 x y = (x + y) % 2 ^ 64
+
+abbrev pub sub64 : ℕ → ℕ → ℕ
+sub64 x y = (x + 2 ^ 64 - y) % 2 ^ 64
+
+abbrev pub mul64 : ℕ → ℕ → ℕ
+mul64 x y = x * y % 2 ^ 64
+
+-- `x << k` on `u64` and on `u32`
+abbrev pub shl64 : ℕ → ℕ → ℕ
+shl64 x k = x * 2 ^ k % 2 ^ 64
+
+abbrev pub shl32 : ℕ → ℕ → ℕ
+shl32 x k = x * 2 ^ k % 2 ^ 32
+
+-- `~x` on `u64`
+abbrev pub not64 : ℕ → ℕ
+not64 x = 2 ^ 64 - 1 - x
+
+abbrev pub lower32 : ℕ → ℕ
+lower32 x = x % 2 ^ 32
+
+abbrev pub higher32 : ℕ → ℕ
+higher32 x = x / 2 ^ 32
+
+-- `bswap32` and `bswap64`: the number whose bytes, from the highest, are x's bytes from the lowest
+abbrev pub bswap32 : ℕ → ℕ
+bswap32 x = of_big_endian (little_endian 4 x)
+
+abbrev pub bswap64 : ℕ → ℕ
+bswap64 x = of_big_endian (little_endian 8 x)
+
+-- The lower half of a full 128-bit product, xor its higher half
+abbrev pub fold64 : ℕ → ℕ → ℕ
+fold64 x y = bit_xor (x * y % 2 ^ 64) (x * y / 2 ^ 64)
+
+-- A 128-bit result from its halves
+abbrev pub to128 : (low high : ℕ) → ℕ
+to128 low high = low + 2 ^ 64 * high
+
+-- The `count` bytes from `at` on, as a little-endian number
+abbrev pub word : (count at : ℕ) (bytes : List ℕ) → ℕ
+word count at bytes = of_little_endian (take count (drop at bytes))
+
+abbrev pub r64 : (bytes : List ℕ) (at : ℕ) → ℕ
+r64 bytes at = word 8 at bytes
+
+abbrev pub r32 : (bytes : List ℕ) (at : ℕ) → ℕ
+r32 bytes at = word 4 at bytes
+
+-- `step` for start, start + 1, ..., start + count - 1 in turn: the specification's `for` loops
+abbrev pub iter : {A : Type 0} (step : ℕ → A → A) (start count : ℕ) (a : A) → A
+iter step start zero a = a
+iter step start (suc n) a = iter step (suc start) n (step start a)
+
+-- ---- Constants
+
+abbrev pub prime32_1 : ℕ
+prime32_1 = 0x9E3779B1
+
+abbrev pub prime32_2 : ℕ
+prime32_2 = 0x85EBCA77
+
+abbrev pub prime32_3 : ℕ
+prime32_3 = 0xC2B2AE3D
+
+abbrev pub prime64_1 : ℕ
+prime64_1 = 0x9E3779B185EBCA87
+
+abbrev pub prime64_2 : ℕ
+prime64_2 = 0xC2B2AE3D27D4EB4F
+
+abbrev pub prime64_3 : ℕ
+prime64_3 = 0x165667B19E3779F9
+
+abbrev pub prime64_4 : ℕ
+prime64_4 = 0x85EBCA77C2B2AE63
+
+abbrev pub prime64_5 : ℕ
+prime64_5 = 0x27D4EB2F165667C5
+
+abbrev pub prime_mx1 : ℕ
+prime_mx1 = 0x165667919E3779F9
+
+abbrev pub prime_mx2 : ℕ
+prime_mx2 = 0x9FB21C651E98DF25
+
+-- ---- Seed and secret
+
+-- The least length of a secret
+abbrev pub secret_size_min : ℕ
+secret_size_min = 136
+
+abbrev pub default_secret : List ℕ
+default_secret = [
+  0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
+  0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+  0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+  0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+  0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3,
+  0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+  0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d,
+  0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+  0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb,
+  0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+  0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce,
+  0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e ]
+
+-- `deriveSecret(seed)`: the default secret as 24 words; the seed is added to the even ones and taken from the odd
+-- ones. `derive_pair seed i` is the bytes of the words 2i and 2i + 1.
+abbrev pub derive_pair : (seed i : ℕ) → List ℕ
+derive_pair seed i =
+    little_endian 8 (add64 (r64 default_secret (16 * i)) seed)
+      ++ little_endian 8 (sub64 (r64 default_secret (16 * i + 8)) seed)
+
+abbrev pub derive_from : (seed i count : ℕ) → List ℕ
+derive_from seed i zero = []
+derive_from seed i (suc n) = derive_pair seed i ++ derive_from seed (suc i) n
+
+abbrev pub derive_secret : ℕ → List ℕ
+derive_secret seed = derive_from seed 0 12
+
+-- ---- Avalanche
+
+abbrev pub avalanche : ℕ → ℕ
+avalanche x =
+    let a : ℕ = mul64 (bit_xor x (x / 2 ^ 37)) prime_mx1 in
+    bit_xor a (a / 2 ^ 32)
+
+abbrev pub avalanche_xxh64 : ℕ → ℕ
+avalanche_xxh64 x =
+    let a : ℕ = mul64 (bit_xor x (x / 2 ^ 33)) prime64_2 in
+    let b : ℕ = mul64 (bit_xor a (a / 2 ^ 29)) prime64_3 in
+    bit_xor b (b / 2 ^ 32)
+
+-- ---- Inputs of 0 to 16 bytes
+
+abbrev pub h64_empty : (secret : List ℕ) (seed : ℕ) → ℕ
+h64_empty secret seed = avalanche_xxh64 (bit_xor (bit_xor seed (r64 secret 56)) (r64 secret 64))
+
+abbrev pub h128_empty : (secret : List ℕ) (seed : ℕ) → ℕ
+h128_empty secret seed =
+    to128 (avalanche_xxh64 (bit_xor (bit_xor seed (r64 secret 64)) (r64 secret 72)))
+      (avalanche_xxh64 (bit_xor (bit_xor seed (r64 secret 80)) (r64 secret 88)))
+
+-- | last byte | length | first byte | middle-or-last byte |
+abbrev pub combined : List ℕ → ℕ
+combined input =
+    let n : ℕ = length input in
+    bit_or (bit_or (bit_or (get_or input (n - 1) 0) (shl32 n 8)) (shl32 (get_or input 0 0) 16))
+      (shl32 (get_or input (n / 2) 0) 24)
+
+abbrev pub h64_1to3 : (input secret : List ℕ) (seed : ℕ) → ℕ
+h64_1to3 input secret seed =
+    avalanche_xxh64 (bit_xor (add64 (bit_xor (r32 secret 0) (r32 secret 4)) seed) (combined input))
+
+abbrev pub h128_1to3 : (input secret : List ℕ) (seed : ℕ) → ℕ
+h128_1to3 input secret seed =
+    let c : ℕ = combined input in
+    let low : ℕ = bit_xor (add64 (bit_xor (r32 secret 0) (r32 secret 4)) seed) c in
+    let high : ℕ = bit_xor (sub64 (bit_xor (r32 secret 8) (r32 secret 12)) seed) (rotate_left 32 (bswap32 c) 13) in
+    to128 (avalanche_xxh64 low) (avalanche_xxh64 high)
+
+abbrev pub modified_seed : ℕ → ℕ
+modified_seed seed = bit_xor seed (shl64 (bswap32 (lower32 seed)) 32)
+
+abbrev pub h64_4to8 : (input secret : List ℕ) (seed : ℕ) → ℕ
+h64_4to8 input secret seed =
+    let n : ℕ = length input in
+    let c : ℕ = bit_or (r32 input (n - 4)) (shl64 (r32 input 0) 32) in
+    let v0 : ℕ = bit_xor (sub64 (bit_xor (r64 secret 8) (r64 secret 16)) (modified_seed seed)) c in
+    let v1 : ℕ = bit_xor (bit_xor v0 (rotate_left 64 v0 49)) (rotate_left 64 v0 24) in
+    let v2 : ℕ = mul64 v1 prime_mx2 in
+    let v3 : ℕ = bit_xor v2 (add64 (v2 / 2 ^ 35) n) in
+    let v4 : ℕ = mul64 v3 prime_mx2 in
+    bit_xor v4 (v4 / 2 ^ 28)
+
+abbrev pub h128_4to8 : (input secret : List ℕ) (seed : ℕ) → ℕ
+h128_4to8 input secret seed =
+    let n : ℕ = length input in
+    let c : ℕ = bit_or (r32 input 0) (shl64 (r32 input (n - 4)) 32) in
+    let v : ℕ = bit_xor (add64 (bit_xor (r64 secret 16) (r64 secret 24)) (modified_seed seed)) c in
+    let m : ℕ = v * add64 prime64_1 (shl64 n 2) in
+    let high : ℕ = add64 (m / 2 ^ 64) (shl64 (m % 2 ^ 64) 1) in
+    let l1 : ℕ = bit_xor (m % 2 ^ 64) (high / 2 ^ 3) in
+    let l2 : ℕ = bit_xor l1 (l1 / 2 ^ 35) in
+    let l3 : ℕ = mul64 l2 prime_mx2 in
+    to128 (bit_xor l3 (l3 / 2 ^ 28)) (avalanche high)
+
+abbrev pub h64_9to16 : (input secret : List ℕ) (seed : ℕ) → ℕ
+h64_9to16 input secret seed =
+    let n : ℕ = length input in
+    let low : ℕ = bit_xor (add64 (bit_xor (r64 secret 24) (r64 secret 32)) seed) (r64 input 0) in
+    let high : ℕ = bit_xor (sub64 (bit_xor (r64 secret 40) (r64 secret 48)) seed) (r64 input (n - 8)) in
+    avalanche (add64 (add64 (add64 n (bswap64 low)) high) (fold64 low high))
+
+abbrev pub h128_9to16 : (input secret : List ℕ) (seed : ℕ) → ℕ
+h128_9to16 input secret seed =
+    let n : ℕ = length input in
+    let first : ℕ = r64 input 0 in
+    let last : ℕ = r64 input (n - 8) in
+    let val1 : ℕ = bit_xor (bit_xor (sub64 (bit_xor (r64 secret 32) (r64 secret 40)) seed) first) last in
+    let val2 : ℕ = bit_xor (add64 (bit_xor (r64 secret 48) (r64 secret 56)) seed) last in
+    let m : ℕ = val1 * prime64_1 in
+    let low : ℕ = add64 (m % 2 ^ 64) (shl64 (n - 1) 54) in
+    let high : ℕ = add64 (add64 (m / 2 ^ 64) (shl64 (higher32 val2) 32)) (mul64 (lower32 val2) prime32_2) in
+    let low2 : ℕ = bit_xor low (bswap64 high) in
+    let m2 : ℕ = low2 * prime64_2 in
+    to128 (avalanche (m2 % 2 ^ 64)) (avalanche (add64 (m2 / 2 ^ 64) (mul64 high prime64_2)))
+
+abbrev pub h64_0to16 : (input secret : List ℕ) (seed : ℕ) → ℕ
+h64_0to16 input secret seed =
+    let n : ℕ = length input in
+    cond (ltb 8 n) (h64_9to16 input secret seed)
+      (cond (leb 4 n) (h64_4to8 input secret seed)
+        (cond (ltb 0 n) (h64_1to3 input secret seed) (h64_empty secret seed)))
+
+abbrev pub h128_0to16 : (input secret : List ℕ) (seed : ℕ) → ℕ
+h128_0to16 input secret seed =
+    let n : ℕ = length input in
+    cond (ltb 8 n) (h128_9to16 input secret seed)
+      (cond (leb 4 n) (h128_4to8 input secret seed)
+        (cond (ltb 0 n) (h128_1to3 input secret seed) (h128_empty secret seed)))
+
+-- ---- Inputs of 17 to 240 bytes
+
+-- `mixStep(input[at:at+16], secretOffset, seed)`
+abbrev pub mix_step : (input : List ℕ) (at : ℕ) (secret : List ℕ) (offset seed : ℕ) → ℕ
+mix_step input at secret offset seed =
+    fold64 (bit_xor (r64 input at) (add64 (r64 secret offset) seed))
+      (bit_xor (r64 input (at + 8)) (sub64 (r64 secret (offset + 8)) seed))
+
+-- The two accumulators of XXH3-128
+pub record Accs : Type 0 where
+  pub a0 : ℕ
+  pub a1 : ℕ
+
+-- `mixTwoChunks(input[at1:at1+16], input[at2:at2+16], secretOffset, seed)`
+abbrev pub mix_two : (input : List ℕ) (at1 at2 : ℕ) (secret : List ℕ) (offset seed : ℕ) → Accs → Accs
+mix_two input at1 at2 secret offset seed acc = record {
+  a0 = bit_xor (add64 acc.a0 (mix_step input at1 secret offset seed)) (add64 (r64 input at2) (r64 input (at2 + 8)));
+  a1 = bit_xor (add64 acc.a1 (mix_step input at2 secret (offset + 16) seed)) (add64 (r64 input at1) (r64 input (at1 + 8)));
+}
+
+-- The rounds i = count - 1 down to 0 of the loops for 17 to 128 bytes
+abbrev pub down64 : (input secret : List ℕ) (seed count acc : ℕ) → ℕ
+down64 input secret seed zero acc = acc
+down64 input secret seed (suc i) acc =
+    down64 input secret seed i
+      (add64 (add64 acc (mix_step input (i * 16) secret (i * 32) seed))
+        (mix_step input (length input - i * 16 - 16) secret (i * 32 + 16) seed))
+
+abbrev pub down128 : (input secret : List ℕ) (seed count : ℕ) (acc : Accs) → Accs
+down128 input secret seed zero acc = acc
+down128 input secret seed (suc i) acc =
+    down128 input secret seed i (mix_two input (i * 16) (length input - i * 16 - 16) secret (i * 32) seed acc)
+
+abbrev pub rounds17 : ℕ → ℕ
+rounds17 n = (n - 1) / 2 ^ 5 + 1
+
+abbrev pub h64_17to128 : (input secret : List ℕ) (seed : ℕ) → ℕ
+h64_17to128 input secret seed =
+    avalanche (down64 input secret seed (rounds17 (length input)) (mul64 (length input) prime64_1))
+
+-- `XXH3_128_17to240()`, the finalization of both
+abbrev pub end128 : (n seed : ℕ) (acc : Accs) → ℕ
+end128 n seed acc =
+    to128 (avalanche (add64 acc.a0 acc.a1))
+      (sub64 0 (avalanche (add64 (add64 (mul64 acc.a0 prime64_1) (mul64 acc.a1 prime64_4))
+        (mul64 (sub64 n seed) prime64_2))))
+
+abbrev pub h128_17to128 : (input secret : List ℕ) (seed : ℕ) → ℕ
+h128_17to128 input secret seed =
+    let n : ℕ = length input in
+    end128 n seed (down128 input secret seed (rounds17 n) (record { a0 = mul64 n prime64_1; a1 = 0 }))
+
+abbrev pub h64_129to240 : (input secret : List ℕ) (seed : ℕ) → ℕ
+h64_129to240 input secret seed =
+    let n : ℕ = length input in
+    let first : ℕ =
+      iter (λ i acc. add64 acc (mix_step input (i * 16) secret (i * 16) seed)) 0 8 (mul64 n prime64_1) in
+    let rest : ℕ =
+      iter (λ i acc. add64 acc (mix_step input (i * 16) secret ((i - 8) * 16 + 3) seed)) 8 (n / 2 ^ 4 - 8)
+        (avalanche first) in
+    avalanche (add64 rest (mix_step input (n - 16) secret 119 seed))
+
+abbrev pub h128_129to240 : (input secret : List ℕ) (seed : ℕ) → ℕ
+h128_129to240 input secret seed =
+    let n : ℕ = length input in
+    let first : Accs =
+      iter (λ i acc. mix_two input (i * 32) (i * 32 + 16) secret (i * 32) seed acc) 0 4
+        (record { a0 = mul64 n prime64_1; a1 = 0 }) in
+    let rest : Accs =
+      iter (λ i acc. mix_two input (i * 32) (i * 32 + 16) secret ((i - 4) * 32 + 3) seed acc) 4 (n / 2 ^ 5 - 4)
+        (record { a0 = avalanche first.a0; a1 = avalanche first.a1 }) in
+    end128 n seed (mix_two input (n - 16) (n - 32) secret 103 (sub64 0 seed) rest)
+
+-- ---- Inputs above 240 bytes
+
+abbrev pub initial_acc : List ℕ
+initial_acc = [ prime32_3, prime64_1, prime64_2, prime64_3, prime64_4, prime32_2, prime64_5, prime32_1 ]
+
+-- One turn of the loop of `accumulate(stripe, secretOffset)`, for the stripe at `at`
+abbrev pub accumulate_lane : (input : List ℕ) (at : ℕ) (secret : List ℕ) (offset i : ℕ) (acc : List ℕ) → List ℕ
+accumulate_lane input at secret offset i acc =
+    let lane : ℕ = r64 input (at + 8 * i) in
+    let value : ℕ = bit_xor lane (r64 secret (offset + 8 * i)) in
+    let swapped : List ℕ = set acc (bit_xor i 1) (add64 (get_or acc (bit_xor i 1) 0) lane) in
+    set swapped i (add64 (get_or swapped i 0) (mul64 (lower32 value) (higher32 value)))
+
+abbrev pub accumulate : (input : List ℕ) (at : ℕ) (secret : List ℕ) (offset : ℕ) (acc : List ℕ) → List ℕ
+accumulate input at secret offset acc = iter (accumulate_lane input at secret offset) 0 8 acc
+
+abbrev pub stripes_per_block : List ℕ → ℕ
+stripes_per_block secret = (length secret - 64) / 8
+
+abbrev pub block_size : List ℕ → ℕ
+block_size secret = 64 * stripes_per_block secret
+
+-- `round_accumulate(block)` for the block at `at`
+abbrev pub round_accumulate : (input : List ℕ) (at : ℕ) (secret : List ℕ) (acc : List ℕ) → List ℕ
+round_accumulate input at secret acc =
+    iter (λ n a. accumulate input (at + n * 64) secret (n * 8) a) 0 (stripes_per_block secret) acc
+
+abbrev pub scramble_lane : (secret : List ℕ) (i : ℕ) (acc : List ℕ) → List ℕ
+scramble_lane secret i acc =
+    let x : ℕ = get_or acc i 0 in
+    set acc i (mul64 (bit_xor (bit_xor x (x / 2 ^ 47)) (r64 secret (length secret - 64 + 8 * i))) prime32_1)
+
+abbrev pub round_scramble : (secret : List ℕ) (acc : List ℕ) → List ℕ
+round_scramble secret acc = iter (scramble_lane secret) 0 8 acc
+
+-- Step 2 is looped while more than one block is left.
+abbrev pub blocks : (input secret : List ℕ) → ℕ
+blocks input secret = (length input - 1) / block_size secret
+
+abbrev pub all_blocks : (input secret : List ℕ) (acc : List ℕ) → List ℕ
+all_blocks input secret acc =
+    iter (λ b a. round_scramble secret (round_accumulate input (b * block_size secret) secret a)) 0
+      (blocks input secret) acc
+
+-- `lastRound(block, len, lastStripe)`
+abbrev pub last_round : (input secret : List ℕ) (acc : List ℕ) → List ℕ
+last_round input secret acc =
+    let start : ℕ = blocks input secret * block_size secret in
+    let full : ℕ = (length input - start - 1) / 64 in
+    accumulate input (length input - 64) secret (length secret - 71)
+      (iter (λ n a. accumulate input (start + n * 64) secret (n * 8) a) 0 full acc)
+
+abbrev pub long_acc : (input secret : List ℕ) → List ℕ
+long_acc input secret = last_round input secret (all_blocks input secret initial_acc)
+
+-- `finalMerge(initValue, secretOffset)`
+abbrev pub final_merge : (acc secret : List ℕ) (init offset : ℕ) → ℕ
+final_merge acc secret init offset =
+    avalanche
+      (iter (λ i r. add64 r (fold64 (bit_xor (get_or acc (2 * i) 0) (r64 secret (offset + 16 * i)))
+          (bit_xor (get_or acc (2 * i + 1) 0) (r64 secret (offset + 16 * i + 8))))) 0 4 init)
+
+abbrev pub h64_long : (input secret : List ℕ) → ℕ
+h64_long input secret = final_merge (long_acc input secret) secret (mul64 (length input) prime64_1) 11
+
+abbrev pub h128_long : (input secret : List ℕ) → ℕ
+h128_long input secret =
+    let acc : List ℕ = long_acc input secret in
+    to128 (final_merge acc secret (mul64 (length input) prime64_1) 11)
+      (final_merge acc secret (not64 (mul64 (length input) prime64_2)) (length secret - 75))
+
+-- ---- The whole functions
+
+-- With this secret and seed. The secret has at least 136 bytes.
+abbrev pub xxh3_64_core : (input secret : List ℕ) (seed : ℕ) → ℕ
+xxh3_64_core input secret seed =
+    let n : ℕ = length input in
+    cond (leb n 16) (h64_0to16 input secret seed)
+      (cond (leb n 128) (h64_17to128 input secret seed)
+        (cond (leb n 240) (h64_129to240 input secret seed) (h64_long input secret)))
+
+abbrev pub xxh3_128_core : (input secret : List ℕ) (seed : ℕ) → ℕ
+xxh3_128_core input secret seed =
+    let n : ℕ = length input in
+    cond (leb n 16) (h128_0to16 input secret seed)
+      (cond (leb n 128) (h128_17to128 input secret seed)
+        (cond (leb n 240) (h128_129to240 input secret seed) (h128_long input secret)))
+
+-- `XXH3_64bits`, `XXH3_64bits_withSecret`, `XXH3_64bits_withSeed`: a seed is used with the default secret, except
+-- for inputs above 240 bytes, which use the secret derived from it.
+abbrev pub xxh3_64 : List ℕ → ℕ
+xxh3_64 input = xxh3_64_core input default_secret 0
+
+abbrev pub xxh3_64_with_secret : (input secret : List ℕ) → ℕ
+xxh3_64_with_secret input secret = xxh3_64_core input secret 0
+
+abbrev pub xxh3_64_with_seed : (input : List ℕ) (seed : ℕ) → ℕ
+xxh3_64_with_seed input seed =
+    cond (leb (length input) 240) (xxh3_64_core input default_secret seed) (h64_long input (derive_secret seed))
+
+abbrev pub xxh3_128 : List ℕ → ℕ
+xxh3_128 input = xxh3_128_core input default_secret 0
+
+abbrev pub xxh3_128_with_secret : (input secret : List ℕ) → ℕ
+xxh3_128_with_secret input secret = xxh3_128_core input secret 0
+
+abbrev pub xxh3_128_with_seed : (input : List ℕ) (seed : ℕ) → ℕ
+xxh3_128_with_seed input seed =
+    cond (leb (length input) 240) (xxh3_128_core input default_secret seed) (h128_long input (derive_secret seed))

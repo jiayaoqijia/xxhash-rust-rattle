@@ -1,0 +1,107 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The default tactic. The files below have the lemmas, and the goals that it leaves.
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Checks
+pub mod Copies
+pub mod Hashers
+pub mod Hashing
+pub mod Lanes
+pub mod Loops
+pub mod Secret
+pub mod Streaming
+pub mod Words
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.xxhash_rust.crate.needs use
+    long-accumulate-returns-goal, long-final_merge-returns-goal, long-scramble-returns-goal,
+    long-stripes-loop-k-preserved-goal, mid-h128_129to240-loop-j-preserved-goal,
+    mid-h64_129to240-loop-j-preserved-goal, secret-custom_default_secret-loop-i-preserved-goal, secret-put-returns-goal, short-combined-returns-goal
+from Rattle.xxhash_rust.crate.proofs.Lanes use accumulate-lanes, scramble-lanes
+from Rattle.xxhash_rust.crate.proofs.Copies use put_by
+from Rattle.xxhash_rust.crate.proofs.Loops use iter-next, iter-next0, iter-snoc
+from Rattle.xxhash_rust.crate.proofs.Secret use derive-step
+from std.Path use ◌∙◌
+from Rattle.xxhash_rust.crate.proofs.Words use got
+
+pub ruleset default_tactic = (auto, iter-snoc)
+
+pub short-combined-returns {𝓁} : short-combined-returns-goal {𝓁}
+short-combined-returns known =
+    grind (known.len-n.ensures.value, got known.args.input.now _ _ known.element-input.is,
+      got known.args.input.now _ _ known.element-input-2.is, got known.args.input.now _ _ known.element-input-3.is)
+
+pub secret-put-returns {𝓁} : secret-put-returns-goal {𝓁}
+secret-put-returns known =
+    known.end-target
+    ∙ put_by known.args.target.old known.args.source.now known.borrow-split_at_mut.new
+        known.split_at_mut.result.0.old known.split_at_mut.result.0.new known.split_at_mut.result.1.old
+        known.split_at_mut.result.1.new known.split_at_mut-2.result.0.new known.split_at_mut-2.result.1.old
+        known.split_at_mut-2.result.1.new known.args.at known.len.result known.len.ensures.value
+        known.split_at_mut.ensures.front known.split_at_mut.ensures.rest known.split_at_mut.ensures.writes_back
+        known.end-value-2.0 known.split_at_mut-2.ensures.rest
+        (known.end-value-2.1.0 ∙ known.split_at_mut-2.ensures.writes_back)
+        (known.end-value.0 ∙ known.copy_from_slice.ensures.value) known.end-value.1.0
+
+-- ---- Long inputs
+
+pub long-accumulate-returns {𝓁} : long-accumulate-returns-goal {𝓁}
+long-accumulate-returns known =
+    rw (known.add-2.ensures.value, known.add.ensures.value, known.mul-product.ensures.value,
+        known.bitand.ensures.value, known.shr.ensures.value, known.splat.ensures.value, known.splat-2.ensures.value,
+        known.bitxor-key.ensures.value, known.lanes.ensures.value, known.lanes-2.ensures.value,
+        known.swapped_lanes.ensures.value)
+      (accumulate-lanes known.args.input.now known.args.at known.args.secret.now known.args.offset known.args.acc
+        known.ranges.acc-length)
+
+pub long-scramble-returns {𝓁} : long-scramble-returns-goal {𝓁}
+long-scramble-returns known =
+    rw (known.mul.ensures.value, known.bitxor-2.ensures.value, known.bitxor.ensures.value, known.shr.ensures.value,
+        known.splat.ensures.value, known.lanes.ensures.value, known.splat-2.ensures.value, known.len.ensures.value)
+      (scramble-lanes known.args.secret.now known.args.acc known.ranges.acc-length)
+
+pub long-final_merge-returns {𝓁} : long-final_merge-returns-goal {𝓁}
+long-final_merge-returns known =
+    let a = known.to_array-a.result in
+    grind (known.to_array-a.ensures.value, got a 0 _ known.element-a.is, got a 1 _ known.element-a-2.is,
+      got a 2 _ known.element-a-3.is, got a 3 _ known.element-a-4.is, got a 4 _ known.element-a-5.is,
+      got a 5 _ known.element-a-6.is, got a 6 _ known.element-a-7.is, got a 7 _ known.element-a-8.is)
+
+pub long-stripes-loop-k-preserved {𝓁} : long-stripes-loop-k-preserved-goal {𝓁}
+long-stripes-loop-k-preserved known =
+    ( omega (known.k.is, known.loop-k-test.is),
+      iter-next0 _ known.loop-k.k known.k.result _ known.loop-k.acc known.accumulate-acc.result known.k.is
+        known.loop-k.invariant.1 known.accumulate-acc.ensures.value )
+
+-- ---- 129 to 240 bytes
+
+pub mid-h64_129to240-loop-j-preserved {𝓁} : mid-h64_129to240-loop-j-preserved-goal {𝓁}
+mid-h64_129to240-loop-j-preserved known =
+    let inv = known.loop-j.invariant in
+    ( inv.0, inv.1, omega (inv.2, known.j.is), omega (known.loop-j-test.is, known.j.is),
+      iter-next _ 8 known.loop-j.j known.j.result _ known.loop-j.acc known.wrapping_add-acc-2.result inv.2 known.j.is
+        inv.4 (grind (known.wrapping_add-acc-2.ensures.value, known.mix_step-2.ensures.value)) )
+
+pub mid-h128_129to240-loop-j-preserved {𝓁} : mid-h128_129to240-loop-j-preserved-goal {𝓁}
+mid-h128_129to240-loop-j-preserved known =
+    let inv = known.loop-j.invariant in
+    ( inv.0, inv.1, omega (inv.2, known.j.is), omega (known.loop-j-test.is, known.j.is),
+      iter-next _ 4 known.loop-j.j known.j.result _ _ _ inv.2 known.j.is inv.4 known.mix_two-b0-2.ensures.value )
+
+-- ---- The secret of a seed
+
+pub secret-custom_default_secret-loop-i-preserved {𝓁} : secret-custom_default_secret-loop-i-preserved-goal {𝓁}
+secret-custom_default_secret-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let i = known.loop-i.i in
+    ( omega (known.i.is, known.loop-i-test.is), known.ranges-returned-result-2.result-length,
+      grind (derive-step known.args.seed i known.loop-i.result known.borrow-put.new known.borrow-put-2.new
+        known.to_le_bytes.result known.to_le_bytes-2.result inv.1 known.ranges-returned-result.result-length
+        known.loop-i-test.is inv.2
+        (grind (known.to_le_bytes.ensures.value, known.wrapping_add.ensures.value, known.r64.ensures.value))
+        (grind (known.to_le_bytes-2.ensures.value, known.wrapping_sub.ensures.value, known.r64-2.ensures.value))
+        known.to_le_bytes.range-length known.to_le_bytes-2.range-length known.put.ensures.value
+        known.put-2.ensures.value, known.i.is) )

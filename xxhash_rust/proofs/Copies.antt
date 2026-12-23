@@ -1,0 +1,28 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- Copyright 2026 The twox-hash-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- A copy into a buffer, from what two splits and the copy leave. This is `put_by` of twox-hash-rattle.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.List use drop, drop-drop, length, take
+from std.List use List, ◌++◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+abbrev pub pasted : (at : ℕ) (old new : List ℕ) → List ℕ
+pasted at old new = take at old ++ (new ++ drop (at + length new) old)
+
+pub put_by : (old source new a a2 b b2 c2 d d2 : List ℕ) (at size : ℕ)
+    → size ≡ length source
+    → a ≡ take at old
+    → b ≡ drop at old
+    → new ≡ a2 ++ b2
+    → a2 ≡ a
+    → d ≡ drop size b
+    → b2 ≡ c2 ++ d2
+    → c2 ≡ source
+    → d2 ≡ d
+    → new ≡ pasted at old source
+put_by old source new a a2 b b2 c2 d d2 at size is_size is_a is_b is_new is_a2 is_d is_b2 is_c2 is_d2 =
+    let rest : drop size b ≡ drop (at + length source) old =
+      ap (drop size) is_b ∙ drop-drop size at old ∙ ap (λ n. drop (at + n) old) is_size in cc

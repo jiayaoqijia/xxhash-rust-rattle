@@ -1,0 +1,45 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- One more turn of a loop of the specification
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.xxhash_rust.specs use iter
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub iter-snoc : {A : Type 0} (step : ℕ → A → A) (start n : ℕ) (a : A)
+    → iter step start (suc n) a ≡ step (start + n) (iter step start n a)
+iter-snoc step start zero a = let e : start ≡ start + 0 = omega in ap (λ k. step k a) e
+iter-snoc step start (suc n) a =
+    let e : suc start + n ≡ start + suc n = omega in
+    iter-snoc step (suc start) n (step start a) ∙ ap (λ k. step k (iter step (suc start) n (step start a))) e
+
+-- The next turn of a loop that started at `start`
+pub iter-next : {A : Type 0} (step : ℕ → A → A) (start j j2 : ℕ) (a b c : A)
+    → start ≤ j → j2 ≡ j + 1 → b ≡ iter step start (j - start) a → c ≡ step j b
+    → c ≡ iter step start (j2 - start) a
+iter-next step start j j2 a b c le next inv now =
+    let count : j2 - start ≡ suc (j - start) = omega in
+    let place : start + (j - start) ≡ j = omega in
+    now ∙ ap (step j) inv ∙ ap (λ k. step k (iter step start (j - start) a)) (sym place)
+      ∙ sym (iter-snoc step start (j - start) a) ∙ ap (λ m. iter step start m a) (sym count)
+
+pub iter-next0 : {A : Type 0} (step : ℕ → A → A) (j j2 : ℕ) (a b c : A)
+    → j2 ≡ j + 1 → b ≡ iter step 0 j a → c ≡ step j b
+    → c ≡ iter step 0 j2 a
+iter-next0 step j j2 a b c next inv now =
+    let count : j2 ≡ suc j = omega in
+    let place : 0 + j ≡ j = omega in
+    now ∙ ap (step j) inv ∙ ap (λ k. step k (iter step 0 j a)) (sym place)
+      ∙ sym (iter-snoc step 0 j a) ∙ ap (λ m. iter step 0 m a) (sym count)
+
+-- A loop of m + n turns is one of m turns, and then n more.
+pub iter-add : {A : Type 0} (step : ℕ → A → A) (start m n : ℕ) (a : A)
+    → iter step start (m + n) a ≡ iter step (start + m) n (iter step start m a)
+iter-add step start zero n a =
+    ap (λ c. iter step start c a) {x = 0 + n} {y = n} (omega only)
+    ∙ ap (λ s. iter step s n a) {x = start} {y = start + 0} (omega only)
+iter-add step start (suc m) n a =
+    ap (λ c. iter step start c a) {x = suc m + n} {y = suc (m + n)} (omega only)
+    ∙ iter-add step (suc start) m n (step start a)
+    ∙ ap (λ s. iter step s n (iter step (suc start) m (step start a))) {x = suc start + m} {y = start + suc m} (omega only)

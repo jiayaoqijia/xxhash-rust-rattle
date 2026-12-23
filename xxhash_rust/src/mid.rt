@@ -1,0 +1,127 @@
+// Copyright 2026 The xxhash-rust-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Inputs of 17 to 240 bytes
+
+use crate::words::{PRIME64_1, PRIME64_2, PRIME64_4, avalanche, fold64, r64, to128};
+
+/// `mixStep`: 16 bytes of input from `at` and 16 bytes of the secret from `offset`
+#[inline(always)]
+fn mix_step(input: &[u8], at: usize, secret: &[u8], offset: usize, seed: u64) -> u64
+    requires { (at + 16 ≤ length input.now) × (offset + 16 ≤ length secret.now) }
+    ensures { result ≡ specs.mix_step input.now at secret.now offset seed }
+{
+    fold64(
+        r64(input, at) ^ r64(secret, offset).wrapping_add(seed),
+        r64(input, at + 8) ^ r64(secret, offset + 8).wrapping_sub(seed),
+    )
+}
+
+/// `mixTwoChunks` on the accumulators `a0` and `a1`
+#[inline(always)]
+fn mix_two(input: &[u8], at1: usize, at2: usize, secret: &[u8], offset: usize, seed: u64, a0: u64, a1: u64) -> (u64, u64)
+    requires { (at1 + 16 ≤ length input.now) × (at2 + 16 ≤ length input.now) × (offset + 32 ≤ length secret.now) }
+    ensures {
+        record { a0 = result.0; a1 = result.1 }
+          ≡ specs.mix_two input.now at1 at2 secret.now offset seed (record { a0 = a0; a1 = a1 })
+    }
+{
+    let b0 = a0.wrapping_add(mix_step(input, at1, secret, offset, seed)) ^ r64(input, at2).wrapping_add(r64(input, at2 + 8));
+    let b1 = a1.wrapping_add(mix_step(input, at2, secret, offset + 16, seed)) ^ r64(input, at1).wrapping_add(r64(input, at1 + 8));
+    (b0, b1)
+}
+
+#[inline(always)]
+fn end128(n: usize, seed: u64, a0: u64, a1: u64) -> u128
+    ensures { result ≡ specs.end128 n seed (record { a0 = a0; a1 = a1 }) }
+{
+    let high = a0.wrapping_mul(PRIME64_1).wrapping_add(a1.wrapping_mul(PRIME64_4))
+        .wrapping_add((n as u64).wrapping_sub(seed).wrapping_mul(PRIME64_2));
+    to128(avalanche(a0.wrapping_add(a1)), 0u64.wrapping_sub(avalanche(high)))
+}
+
+#[inline(always)]
+pub(crate) fn h64_17to128(input: &[u8], secret: &[u8], seed: u64) -> u64
+    requires { (16 < length input.now) × (length input.now ≤ 128) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h64_17to128 input.now secret.now seed }
+{
+    let n = input.len();
+    let mut acc = (n as u64).wrapping_mul(PRIME64_1);
+    let mut i = (n - 1) / 32 + 1;
+    while i > 0 {
+        i -= 1;
+        acc = acc
+            .wrapping_add(mix_step(input, i * 16, secret, i * 32, seed))
+            .wrapping_add(mix_step(input, n - i * 16 - 16, secret, i * 32 + 16, seed));
+    }
+    avalanche(acc)
+}
+
+#[inline(always)]
+pub(crate) fn h128_17to128(input: &[u8], secret: &[u8], seed: u64) -> u128
+    requires { (16 < length input.now) × (length input.now ≤ 128) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h128_17to128 input.now secret.now seed }
+{
+    let n = input.len();
+    let mut a0 = (n as u64).wrapping_mul(PRIME64_1);
+    let mut a1 = 0;
+    let mut i = (n - 1) / 32 + 1;
+    while i > 0 {
+        i -= 1;
+        let (b0, b1) = mix_two(input, i * 16, n - i * 16 - 16, secret, i * 32, seed, a0, a1);
+        a0 = b0;
+        a1 = b1;
+    }
+    end128(n, seed, a0, a1)
+}
+
+#[inline(never)]
+pub(crate) fn h64_129to240(input: &[u8], secret: &[u8], seed: u64) -> u64
+    requires { (128 < length input.now) × (length input.now ≤ 240) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h64_129to240 input.now secret.now seed }
+{
+    let n = input.len();
+    let mut acc = (n as u64).wrapping_mul(PRIME64_1);
+    let mut i = 0;
+    while i < 8 {
+        acc = acc.wrapping_add(mix_step(input, i * 16, secret, i * 16, seed));
+        i += 1;
+    }
+    acc = avalanche(acc);
+    let chunks = n / 16;
+    let mut j = 8;
+    while j < chunks {
+        acc = acc.wrapping_add(mix_step(input, j * 16, secret, (j - 8) * 16 + 3, seed));
+        j += 1;
+    }
+    avalanche(acc.wrapping_add(mix_step(input, n - 16, secret, 119, seed)))
+}
+
+#[inline(never)]
+pub(crate) fn h128_129to240(input: &[u8], secret: &[u8], seed: u64) -> u128
+    requires { (128 < length input.now) × (length input.now ≤ 240) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h128_129to240 input.now secret.now seed }
+{
+    let n = input.len();
+    let mut a0 = (n as u64).wrapping_mul(PRIME64_1);
+    let mut a1 = 0;
+    let mut i = 0;
+    while i < 4 {
+        let (b0, b1) = mix_two(input, i * 32, i * 32 + 16, secret, i * 32, seed, a0, a1);
+        a0 = b0;
+        a1 = b1;
+        i += 1;
+    }
+    a0 = avalanche(a0);
+    a1 = avalanche(a1);
+    let chunks = n / 32;
+    let mut j = 4;
+    while j < chunks {
+        let (b0, b1) = mix_two(input, j * 32, j * 32 + 16, secret, (j - 4) * 32 + 3, seed, a0, a1);
+        a0 = b0;
+        a1 = b1;
+        j += 1;
+    }
+    let (b0, b1) = mix_two(input, n - 16, n - 32, secret, 103, 0u64.wrapping_sub(seed), a0, a1);
+    end128(n, seed, b0, b1)
+}

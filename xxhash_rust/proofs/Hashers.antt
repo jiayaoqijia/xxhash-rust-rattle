@@ -1,0 +1,355 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the fields of a streaming hasher hold, after each step. Nothing here depends on how a stripe is hashed.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.xxhash_rust.crate.proofs.Copies use pasted
+from Rattle.xxhash_rust.crate.proofs.Streaming use
+    long-stream, run-is, same-stripe, slice, slice-back, slice-front, slice-inner, stream-front, stream-more
+from Rattle.xxhash_rust.specs use Run, accumulate, initial_acc, iter, long_acc, run
+from Rattle.xxhash_rust.specs.Stream use Hasher, holding, stream_acc, stripe_step, taken
+from native.Bool use ltb
+from native.List use
+    drop, drop-append_of_le, drop-drop, drop-take, drop_left, drop_of_length-le, length, length-append, length-drop,
+    length-replicate, length-take_of_le, replicate, take, take-add, take-append, take-append-drop, take-append_of_le, take-take,
+    take_left, take_of_length-le
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- What a contract sees of the fields of a hasher
+abbrev pub view : (acc secret buffer : List ℕ) (kept : ℕ) (before : List ℕ) (stripes total seed : ℕ) → Hasher
+view acc secret buffer kept before stripes total seed = record {
+  acc = acc; secret = secret; kept = take kept buffer; before = before; stripes = stripes; total = total; seed = seed;
+}
+
+abbrev mk : List ℕ → ℕ → Run
+mk a m = record { acc = a; n = m }
+
+-- ---- Lists
+
+pub empty-of : (l : List ℕ) → length l ≡ 0 → l ≡ []
+empty-of [] e = refl
+empty-of (x ∷ l) e = absurd (omega only (e))
+
+pub drop-zero : (l : List ℕ) → drop 0 l ≡ l
+drop-zero l = take-append-drop 0 l
+
+pasted-front : (at : ℕ) (old new : List ℕ) → at ≤ length old → take (at + length new) (pasted at old new) ≡ take at old ++ new
+pasted-front at old new fits =
+    let size : length (take at old ++ new) ≡ at + length new =
+      omega only (length-append (take at old) new, length-take_of_le at old fits) in
+    ap (take (at + length new)) (sym (append_assoc (take at old) new (drop (at + length new) old)))
+    ∙ ap (λ n. take n ((take at old ++ new) ++ drop (at + length new) old)) (sym size)
+    ∙ take_left (take at old ++ new) (drop (at + length new) old)
+
+pasted-fills : (at : ℕ) (old new : List ℕ) → at + length new ≡ length old → pasted at old new ≡ take at old ++ new
+pasted-fills at old new ends =
+    ap (λ l. take at old ++ (new ++ l)) (drop_of_length-le old (omega only ends))
+    ∙ ap (λ l. take at old ++ l) (append-nil new)
+
+pub pasted-all : (old new : List ℕ) → length new ≡ length old → pasted 0 old new ≡ new
+pasted-all old new same = pasted-fills 0 old new (omega only (same)) ∙ refl
+
+-- The bytes from `at` on, `m` and then `m2` of them
+slice-join : (l : List ℕ) (at m m2 : ℕ) → slice l at m ++ slice l (at + m) m2 ≡ slice l at (m + m2)
+slice-join l at m m2 =
+    ap (λ x. slice l at m ++ take m2 x) (sym (drop-drop m at l)) ∙ sym (take-add m m2 (drop at l))
+
+slice-drop : (l : List ℕ) (b a m : ℕ) → slice (drop b l) a m ≡ slice l (b + a) m
+slice-drop l b a m = ap (take m) (drop-drop a b l)
+
+dec-zero : (n : ℕ) → (n ≡ 0) ⊎ (0 < n)
+dec-zero zero = inl refl
+dec-zero (suc n) = inr (omega only)
+
+cond-true : (b : Bool) (x z : List ℕ) → b ≡ true → cond b x z ≡ x
+cond-true true x z e = refl
+cond-true false x z e = absurd (grind only (e))
+
+cond-same : (b b2 : Bool) (x x2 z : List ℕ) → b ≡ b2 → (b ≡ true → x ≡ x2) → cond b x z ≡ cond b2 x2 z
+cond-same true true x x2 z e same = same refl
+cond-same false false x x2 z e same = refl
+cond-same true false x x2 z e same = absurd (grind only (e))
+cond-same false true x x2 z e same = absurd (grind only (e))
+
+-- ---- What a hasher holds
+
+pub record Holds (secret : List ℕ) (seed : ℕ) (seen : List ℕ) (acc buffer : List ℕ) (kept : ℕ) (before : List ℕ)
+    (stripes total : ℕ) : Type 0 where
+  pub acc_is : acc ≡ stream_acc seen secret (4 * taken seen)
+  pub kept_is : take kept buffer ≡ drop (256 * taken seen) seen
+  pub size : kept ≡ length seen - 256 * taken seen
+  pub before_is : before ≡ cond (ltb 256 (length seen)) (slice seen (256 * taken seen - 64) 64) (replicate 64 0)
+  pub stripes_is : stripes ≡ 4 * taken seen % 16
+  pub total_is : total ≡ length seen % 2 ^ 64
+
+-- The fields, from the hasher that a contract sees. Its secret and seed are those of `holding`.
+pub holds : (secret : List ℕ) (seed : ℕ) (seen acc secret2 buffer : List ℕ) (kept : ℕ) (before : List ℕ)
+    (stripes total seed2 : ℕ) → length buffer ≡ 256 → kept ≤ 256
+    → view acc secret2 buffer kept before stripes total seed2 ≡ holding secret seed seen
+    → Holds secret seed seen acc buffer kept before stripes total × (secret2 ≡ secret) × (seed2 ≡ seed)
+unfolding holding
+holds secret seed seen acc secret2 buffer kept before stripes total seed2 room fits is =
+    let kept_is : take kept buffer ≡ drop (256 * taken seen) seen = ap (λ h. h.kept) is in
+    ( record {
+        acc_is = ap (λ h. h.acc) is;
+        kept_is = kept_is;
+        size = omega only (length-take_of_le kept buffer (omega only (room, fits)), ap length kept_is,
+          length-drop (256 * taken seen) seen);
+        before_is = ap (λ h. h.before) is;
+        stripes_is = ap (λ h. h.stripes) is;
+        total_is = ap (λ h. h.total) is;
+      },
+      ap (λ h. h.secret) is, ap (λ h. h.seed) is )
+
+pub is-holding : (secret : List ℕ) (seed : ℕ) (seen acc buffer : List ℕ) (kept : ℕ) (before : List ℕ) (stripes total : ℕ)
+    → acc ≡ stream_acc seen secret (4 * taken seen) → take kept buffer ≡ drop (256 * taken seen) seen
+    → before ≡ cond (ltb 256 (length seen)) (slice seen (256 * taken seen - 64) 64) (replicate 64 0)
+    → stripes ≡ 4 * taken seen % 16 → total ≡ length seen % 2 ^ 64
+    → view acc secret buffer kept before stripes total seed ≡ holding secret seed seen
+unfolding holding
+is-holding secret seed seen acc buffer kept before stripes total a k b s t = λ i. record {
+    acc = a i; secret = secret; kept = k i; before = b i; stripes = s i; total = t i; seed = seed;
+  }
+
+-- A new hasher
+pub fresh : (secret : List ℕ) (seed : ℕ) (acc buffer : List ℕ) → acc ≡ initial_acc
+    → view acc secret buffer 0 (replicate 64 0) 0 0 seed ≡ holding secret seed []
+fresh secret seed acc buffer is = is-holding secret seed [] acc buffer 0 (replicate 64 0) 0 0 is refl refl refl refl
+
+-- ---- A piece that fits into the buffer goes there.
+
+pub kept-short : (secret : List ℕ) (seed : ℕ) (seen acc buffer buffer2 before piece : List ℕ) (kept stripes total total2 : ℕ)
+    → length buffer ≡ 256 → Holds secret seed seen acc buffer kept before stripes total
+    → kept + length piece ≤ 256 → buffer2 ≡ pasted kept buffer piece → total2 ≡ (total + length piece) % 2 ^ 64
+    → view acc secret buffer2 (kept + length piece) before stripes total2 seed ≡ holding secret seed (seen ++ piece)
+kept-short secret seed seen acc buffer buffer2 before piece kept stripes total total2 room held short is_buffer2 is_total =
+    let n = taken seen in
+    let size : length (seen ++ piece) ≡ length seen + length piece = length-append seen piece in
+    let same : taken (seen ++ piece) ≡ n = omega only (size, held.size, short) in
+    let inside : 256 * n ≤ length seen = omega only in
+    let longer : ltb 256 (length seen) ≡ ltb 256 (length (seen ++ piece)) = grind only (size, held.size, short) in
+    is-holding secret seed (seen ++ piece) acc buffer2 (kept + length piece) before stripes total2
+      (held.acc_is ∙ sym (stream-front seen piece secret (4 * n) (omega only inside))
+        ∙ ap (λ t. stream_acc (seen ++ piece) secret (4 * t)) (sym same))
+      (ap (take (kept + length piece)) is_buffer2
+        ∙ pasted-front kept buffer piece (omega only (room, short))
+        ∙ ap (λ it. it ++ piece) held.kept_is
+        ∙ sym (drop-append_of_le (256 * n) seen piece inside)
+        ∙ ap (λ t. drop (256 * t) (seen ++ piece)) (sym same))
+      (held.before_is
+        ∙ cond-same (ltb 256 (length seen)) (ltb 256 (length (seen ++ piece))) (slice seen (256 * n - 64) 64)
+            (slice (seen ++ piece) (256 * taken (seen ++ piece) - 64) 64) (replicate 64 0) longer
+            (λ big. sym (slice-front seen piece (256 * n - 64) 64 (grind only (big, held.size)))
+              ∙ ap (λ t. slice (seen ++ piece) (256 * t - 64) 64) (sym same)))
+      (held.stripes_is ∙ ap (λ t. 4 * t % 16) (sym same))
+      (omega only (is_total, held.total_is, size))
+
+-- ---- A long piece
+
+-- The start of a long piece fills the buffer, whose four stripes go in.
+pub filled : (secret : List ℕ) (seed : ℕ) (seen acc buffer before piece first rest buffer1 acc1 before1 : List ℕ)
+    (kept stripes total st1 : ℕ)
+    → length buffer ≡ 256 → length before ≡ 64 → Holds secret seed seen acc buffer kept before stripes total
+    → 0 < kept → kept ≤ 256 → first ≡ take (256 - kept) piece → rest ≡ drop (256 - kept) piece → 256 - kept < length piece
+    → buffer1 ≡ pasted kept buffer first
+    → mk acc1 st1 ≡ run buffer1 0 secret 4 (mk acc stripes)
+    → before1 ≡ pasted 0 before (drop 192 buffer1)
+    → (rest ≡ drop (256 * (taken seen + 1)) (seen ++ piece)) × (256 * (taken seen + 1) < length (seen ++ piece))
+      × (acc1 ≡ stream_acc (seen ++ piece) secret (4 * (taken seen + 1))) × (st1 ≡ 4 * (taken seen + 1) % 16)
+      × (before1 ≡ slice (seen ++ piece) (256 * (taken seen + 1) - 64) 64)
+filled secret seed seen acc buffer before piece first rest buffer1 acc1 before1 kept stripes total st1 room room2 held some
+    fits is_first is_rest long is_buffer1 is_run is_before1 =
+    let n = taken seen in
+    let all = seen ++ piece in
+    let f = 256 - kept in
+    let size : length all ≡ length seen + length piece = length-append seen piece in
+    let first_size : length first ≡ f = ap length is_first ∙ length-take_of_le f piece (omega only long) in
+    let inside : 256 * n ≤ length seen = omega only in
+    let back_size : length (drop (256 * n) seen) ≡ kept = length-drop (256 * n) seen ∙ omega only (held.size) in
+    let is_block : buffer1 ≡ drop (256 * n) seen ++ first =
+      is_buffer1 ∙ pasted-fills kept buffer first (omega only (first_size, room, fits))
+      ∙ ap (λ it. it ++ first) held.kept_is in
+    let block_size : length buffer1 ≡ 256 =
+      ap length is_block ∙ length-append (drop (256 * n) seen) first ∙ omega only (back_size, first_size, fits) in
+    let whole : slice all (256 * n) 256 ≡ buffer1 =
+      ap (take 256) (drop-append_of_le (256 * n) seen piece inside)
+      ∙ take-append 256 (drop (256 * n) seen) piece
+      ∙ ap₂ ◌++◌ (take_of_length-le (drop (256 * n) seen) {i = 256} (omega only (back_size, fits)))
+          (ap (λ m. take m piece) {x = 256 - length (drop (256 * n) seen)} {y = 256 - kept} (omega only (back_size))
+            ∙ sym is_first)
+      ∙ sym is_block in
+    let window : slice buffer1 0 (64 * 4) ≡ slice all (64 * (4 * n)) (64 * 4) =
+      ap (take 256) (drop-zero buffer1) ∙ take_of_length-le buffer1 {i = 256} (omega only (block_size)) ∙ sym whole
+      ∙ ap (λ a. slice all a 256) (omega only) in
+    let ran = is_run ∙ ap (λ s. run buffer1 0 secret 4 (mk acc s)) held.stripes_is
+      ∙ run-is buffer1 0 secret all 4 (4 * n) acc window in
+    let acc_is : acc ≡ stream_acc all secret (4 * n) =
+      held.acc_is ∙ sym (stream-front seen piece secret (4 * n) (omega only inside)) in
+    ( is_rest ∙ ap (drop f) (sym (drop_left seen piece)) ∙ drop-drop f (length seen) all
+        ∙ ap (λ m. drop m all) {x = length seen + f} {y = 256 * (n + 1)} (omega only (held.size, some)),
+      omega only (size, held.size, long, some),
+      ap (λ r. r.acc) ran ∙ ap (iter (stripe_step all secret) (4 * n) 4) acc_is ∙ stream-more all secret (4 * n) 4
+        ∙ ap (stream_acc all secret) {x = 4 * n + 4} {y = 4 * (n + 1)} (omega only),
+      ap (λ r. r.n) ran ∙ omega only,
+      is_before1 ∙ pasted-all before (drop 192 buffer1) (length-drop 192 buffer1 ∙ omega only (block_size, room2))
+        ∙ ap (drop 192) (sym whole) ∙ drop-take 192 256 (drop (256 * n) all) ∙ ap (take 64) (drop-drop 192 (256 * n) all)
+        ∙ ap (λ a. slice all a 64) {x = 256 * n + 192} {y = 256 * (n + 1) - 64} (omega only) )
+
+-- The chunks of 256 bytes after the first `base`, all but the last, go in from the piece in hand, and the rest of it
+-- into the buffer.
+pub kept-long : (secret : List ℕ) (seed : ℕ) (all rest acc1 acc2 before1 before2 tail buffer buffer2 : List ℕ)
+    (base st1 st2 chunks total2 : ℕ)
+    → 256 < length all → 256 * base < length all → rest ≡ drop (256 * base) all
+    → acc1 ≡ stream_acc all secret (4 * base) → st1 ≡ 4 * base % 16
+    → (0 < base → before1 ≡ slice all (256 * base - 64) 64)
+    → chunks ≡ (length rest - 1) / 256
+    → mk acc2 st2 ≡ run rest 0 secret (4 * chunks) (mk acc1 st1)
+    → (chunks ≡ 0 → before2 ≡ before1) → (0 < chunks → before2 ≡ slice rest (256 * chunks - 64) 64)
+    → tail ≡ drop (256 * chunks) rest → buffer2 ≡ pasted 0 buffer tail
+    → total2 ≡ length all % 2 ^ 64
+    → view acc2 secret buffer2 (length tail) before2 st2 total2 seed ≡ holding secret seed all
+kept-long secret seed all rest acc1 acc2 before1 before2 tail buffer buffer2 base st1 st2 chunks total2 big inside is_rest
+    is_acc1 is_st1 is_before1 is_chunks is_run same_before new_before is_tail is_buffer2 is_total =
+    let rest_size : length rest ≡ length all - 256 * base = ap length is_rest ∙ length-drop (256 * base) all in
+    let count : taken all ≡ base + chunks = omega only (rest_size, is_chunks, inside) in
+    let window : slice rest 0 (64 * (4 * chunks)) ≡ slice all (64 * (4 * base)) (64 * (4 * chunks)) =
+      ap (take (64 * (4 * chunks))) (drop-zero rest ∙ is_rest)
+      ∙ ap (λ a. slice all a (64 * (4 * chunks))) {x = 256 * base} {y = 64 * (4 * base)} (omega only) in
+    let ran = is_run ∙ ap (λ s. run rest 0 secret (4 * chunks) (mk acc1 s)) is_st1
+      ∙ run-is rest 0 secret all (4 * chunks) (4 * base) acc1 window in
+    let is_kept : take (length tail) buffer2 ≡ drop (256 * taken all) all =
+      ap (λ m. take m buffer2) {x = length tail} {y = 0 + length tail} (omega only)
+      ∙ ap (take (0 + length tail)) is_buffer2 ∙ pasted-front 0 buffer tail (omega only)
+      ∙ is_tail ∙ ap (drop (256 * chunks)) is_rest ∙ drop-drop (256 * chunks) (256 * base) all
+      ∙ ap (λ m. drop m all) {x = 256 * base + 256 * chunks} {y = 256 * taken all} (omega only (count)) in
+    let more : ltb 256 (length all) ≡ true = grind only (big) in
+    let is_before : before2 ≡ slice all (256 * taken all - 64) 64 =
+      elim (dec-zero chunks) [
+        | inl none ↦
+          let some : 0 < base = omega only (count, none, big) in
+          same_before none ∙ is_before1 some
+          ∙ ap (λ m. slice all m 64) {x = 256 * base - 64} {y = 256 * taken all - 64} (omega only (count, none))
+        | inr one ↦
+          new_before one ∙ ap (λ l. slice l (256 * chunks - 64) 64) is_rest
+          ∙ slice-drop all (256 * base) (256 * chunks - 64) 64
+          ∙ ap (λ m. slice all m 64) {x = 256 * base + (256 * chunks - 64)} {y = 256 * taken all - 64}
+              (omega only (count, one))
+      ] in
+    is-holding secret seed all acc2 buffer2 (length tail) before2 st2 total2
+      (ap (λ r. r.acc) ran ∙ ap (iter (stripe_step all secret) (4 * base) (4 * chunks)) is_acc1
+        ∙ stream-more all secret (4 * base) (4 * chunks)
+        ∙ ap (stream_acc all secret) {x = 4 * base + 4 * chunks} {y = 4 * taken all} (omega only (count)))
+      is_kept
+      (is_before ∙ sym (cond-true (ltb 256 (length all)) (slice all (256 * taken all - 64) 64) (replicate 64 0) more))
+      (ap (λ r. r.n) ran ∙ omega only (count))
+      is_total
+
+-- ---- The last stripe
+
+-- With 64 bytes kept or more, the stripes before the last one in them go in first.
+pub last-many : (secret seen acc buffer before acc1 : List ℕ) (seed kept stripes total st : ℕ)
+    → length secret ≡ 192 → length buffer ≡ 256 → kept ≤ 256
+    → Holds secret seed seen acc buffer kept before stripes total → 240 < length seen → 64 ≤ kept
+    → mk acc1 st ≡ run buffer 0 secret ((kept - 1) / 64) (mk acc stripes)
+    → accumulate buffer (kept - 64) secret 121 acc1 ≡ long_acc seen secret
+last-many secret seen acc buffer before acc1 seed kept stripes total st size room fits held big many is_run =
+    let n = taken seen in
+    let c = (kept - 1) / 64 in
+    let k_buffer : take kept buffer ≡ drop (256 * n) seen = held.kept_is in
+    let window : slice buffer 0 (64 * c) ≡ slice seen (64 * (4 * n)) (64 * c) =
+      ap (take (64 * c)) (drop-zero buffer)
+      ∙ ap (λ m. take m buffer) {x = 64 * c} {y = min (64 * c) kept} (omega only)
+      ∙ sym (take-take (64 * c) kept buffer) ∙ ap (take (64 * c)) k_buffer
+      ∙ ap (λ a. slice seen a (64 * c)) {x = 256 * n} {y = 64 * (4 * n)} (omega only) in
+    let ran = is_run ∙ ap (λ s. run buffer 0 secret c (mk acc s)) held.stripes_is
+      ∙ run-is buffer 0 secret seen c (4 * n) acc window in
+    let stripes : (length seen - 1) / 64 ≡ 4 * n + c = omega only (held.size, many) in
+    let acc_is : acc1 ≡ stream_acc seen secret ((length seen - 1) / 64) =
+      ap (λ r. r.acc) ran ∙ ap (iter (stripe_step seen secret) (4 * n) c) held.acc_is ∙ stream-more seen secret (4 * n) c
+      ∙ ap (stream_acc seen secret) (sym stripes) in
+    let last : slice buffer (kept - 64) 64 ≡ slice seen (length seen - 64) 64 =
+      ap (λ a. slice buffer a 64) {x = kept - 64} {y = 0 + (kept - 64)} (omega only)
+      ∙ sym (slice-inner buffer 0 kept (kept - 64) 64 (omega only many))
+      ∙ ap (λ l. slice (take kept l) (kept - 64) 64) (drop-zero buffer)
+      ∙ ap (λ l. slice l (kept - 64) 64) k_buffer
+      ∙ slice-drop seen (256 * n) (kept - 64) 64
+      ∙ ap (λ a. slice seen a 64) {x = 256 * n + (kept - 64)} {y = length seen - 64} (omega only (held.size, many)) in
+    same-stripe buffer seen (kept - 64) (length seen - 64) secret 121 acc1 last
+    ∙ ap (accumulate seen (length seen - 64) secret 121) acc_is
+    ∙ ap (λ o. accumulate seen (length seen - 64) secret o (stream_acc seen secret ((length seen - 1) / 64)))
+        {x = 121} {y = length secret - 71} (omega only (size))
+    ∙ sym (long-stream seen secret size)
+
+-- With fewer, the last stripe is the end of the 64 bytes before them, and them.
+pub last-few : (secret seen acc buffer before last1 last : List ℕ) (seed kept stripes total : ℕ)
+    → length secret ≡ 192 → length buffer ≡ 256 → length before ≡ 64 → kept ≤ 256
+    → Holds secret seed seen acc buffer kept before stripes total → 240 < length seen → kept < 64
+    → last1 ≡ pasted 0 (replicate 64 0) (drop kept before) → last ≡ pasted (64 - kept) last1 (take kept buffer)
+    → accumulate last 0 secret 121 acc ≡ long_acc seen secret
+last-few secret seen acc buffer before last1 last seed kept stripes total size room room2 fits held big few is_last1 is_last =
+    let n = taken seen in
+    let more : ltb 256 (length seen) ≡ true = grind only (held.size, big, few) in
+    let is_before : before ≡ slice seen (256 * n - 64) 64 =
+      held.before_is ∙ cond-true (ltb 256 (length seen)) (slice seen (256 * n - 64) 64) (replicate 64 0) more in
+    let d = drop kept before in
+    let d_size : length d ≡ 64 - kept = length-drop kept before ∙ omega only (room2) in
+    let zeros : List ℕ = replicate 64 0 in
+    let zeros_size : length zeros ≡ 64 = length-replicate 64 0 in
+    let last1_size : length last1 ≡ 64 =
+      ap length is_last1 ∙ length-append (take 0 zeros) (d ++ drop (0 + length d) zeros)
+      ∙ omega only (length-append d (drop (0 + length d) zeros), d_size, length-drop (0 + length d) zeros,
+          length-take_of_le 0 zeros (omega only), zeros_size, few) in
+    let front : take (64 - kept) last1 ≡ d =
+      ap (λ m. take m last1) {x = 64 - kept} {y = 0 + length d} (omega only (d_size))
+      ∙ ap (take (0 + length d)) is_last1 ∙ pasted-front 0 (replicate 64 0) d (omega only) in
+    let k = take kept buffer in
+    let k_size : length k ≡ kept = length-take_of_le kept buffer (omega only (room, fits)) in
+    let joined : last ≡ d ++ k =
+      is_last
+      ∙ ap (λ l. take (64 - kept) last1 ++ (k ++ l)) (drop_of_length-le last1 (omega only (k_size, last1_size, few)))
+      ∙ ap (λ l. take (64 - kept) last1 ++ l) (append-nil k)
+      ∙ ap (λ l. l ++ k) front in
+    let d_is : d ≡ slice seen (length seen - 64) (64 - kept) =
+      ap (drop kept) is_before ∙ drop-take kept 64 (drop (256 * n - 64) seen)
+      ∙ ap (take (64 - kept)) (drop-drop kept (256 * n - 64) seen)
+      ∙ ap (λ a. slice seen a (64 - kept)) {x = 256 * n - 64 + kept} {y = length seen - 64}
+          (omega only (held.size, big, few)) in
+    let k_is : k ≡ slice seen (length seen - 64 + (64 - kept)) kept =
+      held.kept_is ∙ sym (take_of_length-le (drop (256 * n) seen) {i = kept} (omega only (length-drop (256 * n) seen, held.size)))
+      ∙ ap (λ a. slice seen a kept) {x = 256 * n} {y = length seen - 64 + (64 - kept)} (omega only (held.size, big, few)) in
+    let whole : slice last 0 64 ≡ slice seen (length seen - 64) 64 =
+      ap (take 64) (drop-zero last) ∙ ap (take 64) joined
+      ∙ ap₂ (λ a b. take 64 (a ++ b)) d_is k_is
+      ∙ ap (take 64) (slice-join seen (length seen - 64) (64 - kept) kept)
+      ∙ take-take 64 (64 - kept + kept) (drop (length seen - 64) seen)
+      ∙ ap (λ m. take m (drop (length seen - 64) seen)) {x = min 64 (64 - kept + kept)} {y = 64} (omega only (few)) in
+    let stripes : (length seen - 1) / 64 ≡ 4 * n = omega only (held.size, big, few) in
+    same-stripe last seen 0 (length seen - 64) secret 121 acc whole
+    ∙ ap (accumulate seen (length seen - 64) secret 121) (held.acc_is ∙ ap (stream_acc seen secret) (sym stripes))
+    ∙ ap (λ o. accumulate seen (length seen - 64) secret o (stream_acc seen secret ((length seen - 1) / 64)))
+        {x = 121} {y = length secret - 71} (omega only (size))
+    ∙ sym (long-stream seen secret size)
+
+-- ---- Digests
+
+pub cond-yes : {A : Type 0} (b : Bool) (x z : A) → b ≡ true → cond b x z ≡ x
+cond-yes true x z e = refl
+cond-yes false x z e = absurd (grind only (e))
+
+pub cond-no : {A : Type 0} (b : Bool) (x z : A) → b ≡ false → cond b x z ≡ z
+cond-no true x z e = absurd (grind only (e))
+cond-no false x z e = refl
+
+-- Up to 240 bytes, all of them are kept.
+pub all-kept : (secret : List ℕ) (seed : ℕ) (seen acc buffer : List ℕ) (kept : ℕ) (before : List ℕ) (stripes total : ℕ)
+    → Holds secret seed seen acc buffer kept before stripes total → length seen ≤ 256 → take kept buffer ≡ seen
+all-kept secret seed seen acc buffer kept before stripes total held short =
+    held.kept_is ∙ ap (λ t. drop (256 * t) seen) {x = taken seen} {y = 0} (omega only (short)) ∙ drop-zero seen
+
+pub total-is : (secret : List ℕ) (seed : ℕ) (seen acc buffer : List ℕ) (kept : ℕ) (before : List ℕ) (stripes total : ℕ)
+    → Holds secret seed seen acc buffer kept before stripes total → length seen < 2 ^ 64 → total ≡ length seen
+total-is secret seed seen acc buffer kept before stripes total held small = held.total_is ∙ omega only (small)

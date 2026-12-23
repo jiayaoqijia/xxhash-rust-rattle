@@ -1,0 +1,38 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the contracts of the steps inside this crate say. Those for callers don't mention it.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from Rattle.xxhash_rust.specs.Xxh3 use accumulate, iter, r64, round_scramble
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+-- The eight words from `at` on, as the lanes of a vector
+abbrev pub lanes_at : (bytes : List ℕ) (at : ℕ) → List ℕ
+lanes_at bytes at = [ r64 bytes at, r64 bytes (at + 8), r64 bytes (at + 16), r64 bytes (at + 24),
+  r64 bytes (at + 32), r64 bytes (at + 40), r64 bytes (at + 48), r64 bytes (at + 56) ]
+
+-- The same, each pair of neighbours swapped
+abbrev pub swapped_at : (bytes : List ℕ) (at : ℕ) → List ℕ
+swapped_at bytes at = [ r64 bytes (at + 8), r64 bytes at, r64 bytes (at + 24), r64 bytes (at + 16),
+  r64 bytes (at + 40), r64 bytes (at + 32), r64 bytes (at + 56), r64 bytes (at + 48) ]
+
+-- `count` stripes from `at` on, the first with the secret from 0 on, the next from 8 on, and so on
+abbrev pub stripes_from : (input : List ℕ) (at : ℕ) (secret : List ℕ) (count : ℕ) (acc : List ℕ) → List ℕ
+stripes_from input at secret count acc = iter (λ n a. accumulate input (at + n * 64) secret (n * 8) a) 0 count acc
+
+-- Stripes on their way into the accumulators: where they are, and which stripe of its block the next one is
+pub record Run : Type 0 where
+  pub acc : List ℕ
+  pub n : ℕ
+
+abbrev pub run_step : (bytes : List ℕ) (at : ℕ) (secret : List ℕ) (s : ℕ) (r : Run) → Run
+run_step bytes at secret s r =
+    let next : List ℕ = accumulate bytes (at + 64 * s) secret (8 * r.n) r.acc in
+    cond (eqb (r.n + 1) 16) (record { acc = round_scramble secret next; n = 0 }) (record { acc = next; n = r.n + 1 })
+
+-- `count` stripes from `at` on
+abbrev pub run : (bytes : List ℕ) (at : ℕ) (secret : List ℕ) (count : ℕ) (r : Run) → Run
+run bytes at secret count r = iter (run_step bytes at secret) 0 count r

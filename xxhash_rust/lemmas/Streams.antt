@@ -1,0 +1,105 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What a streaming hasher's digest is, in terms of the one-shot functions. A hasher made by `Xxh3::with_seed(seed)`
+-- holds `holding (derive_secret seed) seed seen`, one made by `Xxh3::with_secret(secret)` holds
+-- `holding secret 0 seen`, and `Xxh3::new()` and `Xxh3Default::new()` hold `holding default_secret 0 seen`.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.xxhash_rust.specs.Stream use stream_128, stream_64
+from Rattle.xxhash_rust.specs.Xxh3 use
+    default_secret, derive_secret, h128_long, h64_long, xxh3_128, xxh3_128_core, xxh3_128_with_secret,
+    xxh3_128_with_seed, xxh3_64, xxh3_64_core, xxh3_64_with_secret, xxh3_64_with_seed
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The secret of seed 0 is the default secret.
+pub derive-zero : derive_secret 0 ≡ default_secret
+derive-zero = refl
+
+cond-yes : {A : Type 0} (b : Bool) (x z : A) → b ≡ true → cond b x z ≡ x
+cond-yes true x z e = refl
+cond-yes false x z e = absurd (grind only (e))
+
+cond-no : {A : Type 0} (b : Bool) (x z : A) → b ≡ false → cond b x z ≡ z
+cond-no true x z e = absurd (grind only (e))
+cond-no false x z e = refl
+
+secret-of : (seed : ℕ) → ltb 0 seed ≡ false → derive_secret seed ≡ default_secret
+secret-of seed e = ap derive_secret {x = seed} {y = 0} (grind only (e)) ∙ derive-zero
+
+-- ---- XXH3-64
+
+-- `digest` of a hasher made with a seed
+pub digest-with_seed : (seed : ℕ) (seen : List ℕ) → stream_64 (derive_secret seed) seed seen ≡ xxh3_64_with_seed seen seed
+digest-with_seed seed seen = long-or-not (ltb 240 (length seen)) refl
+  where
+    seeded : (c : Bool) → ltb 0 seed ≡ c
+        → cond (ltb 0 seed) (xxh3_64_core seen default_secret seed) (xxh3_64_core seen (derive_secret seed) seed)
+          ≡ xxh3_64_core seen default_secret seed
+    seeded true f = cond-yes (ltb 0 seed) _ _ f
+    seeded false f = cond-no (ltb 0 seed) _ _ f ∙ ap (λ s. xxh3_64_core seen s seed) (secret-of seed f)
+    long-or-not : (b : Bool) → ltb 240 (length seen) ≡ b
+        → stream_64 (derive_secret seed) seed seen ≡ xxh3_64_with_seed seen seed
+    long-or-not true e =
+        cond-yes (ltb 240 (length seen)) _ _ e ∙ sym (cond-no (leb (length seen) 240) _ _ (grind only (e)))
+    long-or-not false e =
+        cond-no (ltb 240 (length seen)) _ _ e ∙ seeded (ltb 0 seed) refl
+        ∙ sym (cond-yes (leb (length seen) 240) _ _ (grind only (e)))
+
+-- The function of the specification, above 240 bytes
+core-long : (seen secret : List ℕ) → ltb 240 (length seen) ≡ true → xxh3_64_core seen secret 0 ≡ h64_long seen secret
+core-long seen secret e =
+    cond-no (leb (length seen) 16) _ _ (grind only (e))
+    ∙ cond-no (leb (length seen) 128) _ _ (grind only (e))
+    ∙ cond-no (leb (length seen) 240) _ _ (grind only (e))
+
+-- `digest` of a hasher made with a secret
+pub digest-with_secret : (secret seen : List ℕ) → stream_64 secret 0 seen ≡ xxh3_64_with_secret seen secret
+digest-with_secret secret seen = long-or-not (ltb 240 (length seen)) refl
+  where
+    long-or-not : (b : Bool) → ltb 240 (length seen) ≡ b → stream_64 secret 0 seen ≡ xxh3_64_with_secret seen secret
+    long-or-not true e = cond-yes (ltb 240 (length seen)) _ _ e ∙ sym (core-long seen secret e)
+    long-or-not false e = cond-no (ltb 240 (length seen)) _ _ e
+
+-- `digest` of `Xxh3::new()` or `Xxh3Default::new()`
+pub digest-default : (seen : List ℕ) → stream_64 default_secret 0 seen ≡ xxh3_64 seen
+digest-default seen = digest-with_secret default_secret seen
+
+-- ---- XXH3-128
+
+pub digest128-with_seed : (seed : ℕ) (seen : List ℕ)
+    → stream_128 (derive_secret seed) seed seen ≡ xxh3_128_with_seed seen seed
+digest128-with_seed seed seen = long-or-not (ltb 240 (length seen)) refl
+  where
+    seeded : (c : Bool) → ltb 0 seed ≡ c
+        → cond (ltb 0 seed) (xxh3_128_core seen default_secret seed) (xxh3_128_core seen (derive_secret seed) seed)
+          ≡ xxh3_128_core seen default_secret seed
+    seeded true f = cond-yes (ltb 0 seed) _ _ f
+    seeded false f = cond-no (ltb 0 seed) _ _ f ∙ ap (λ s. xxh3_128_core seen s seed) (secret-of seed f)
+    long-or-not : (b : Bool) → ltb 240 (length seen) ≡ b
+        → stream_128 (derive_secret seed) seed seen ≡ xxh3_128_with_seed seen seed
+    long-or-not true e =
+        cond-yes (ltb 240 (length seen)) _ _ e ∙ sym (cond-no (leb (length seen) 240) _ _ (grind only (e)))
+    long-or-not false e =
+        cond-no (ltb 240 (length seen)) _ _ e ∙ seeded (ltb 0 seed) refl
+        ∙ sym (cond-yes (leb (length seen) 240) _ _ (grind only (e)))
+
+core128-long : (seen secret : List ℕ) → ltb 240 (length seen) ≡ true → xxh3_128_core seen secret 0 ≡ h128_long seen secret
+core128-long seen secret e =
+    cond-no (leb (length seen) 16) _ _ (grind only (e))
+    ∙ cond-no (leb (length seen) 128) _ _ (grind only (e))
+    ∙ cond-no (leb (length seen) 240) _ _ (grind only (e))
+
+pub digest128-with_secret : (secret seen : List ℕ) → stream_128 secret 0 seen ≡ xxh3_128_with_secret seen secret
+digest128-with_secret secret seen = long-or-not (ltb 240 (length seen)) refl
+  where
+    long-or-not : (b : Bool) → ltb 240 (length seen) ≡ b → stream_128 secret 0 seen ≡ xxh3_128_with_secret seen secret
+    long-or-not true e = cond-yes (ltb 240 (length seen)) _ _ e ∙ sym (core128-long seen secret e)
+    long-or-not false e = cond-no (ltb 240 (length seen)) _ _ e
+
+pub digest128-default : (seen : List ℕ) → stream_128 default_secret 0 seen ≡ xxh3_128 seen
+digest128-default seen = digest128-with_secret default_secret seen

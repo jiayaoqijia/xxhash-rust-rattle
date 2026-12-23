@@ -1,0 +1,30 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.example.crate.needs use checksum-returns-goal
+from Rattle.xxhash_rust.specs.Lemmas.Streams use digest-with_seed
+from Rattle.xxhash_rust.specs.Xxh3 use derive_secret
+from native.List use length, length-append
+from std.List use [], ◌++◌
+from std.Path use ap, ◌∙◌
+
+pub ruleset default_tactic = (auto)
+
+-- The hasher holds both pieces, after the empty start; its digest is that of `xxh3_64_with_seed`.
+pub checksum-returns {𝓁} : checksum-returns-goal {𝓁}
+checksum-returns known =
+    let first = known.args.first.now in
+    let second = known.args.second.now in
+    let secret = derive_secret known.args.seed in
+    let one = known.update.ensures.value secret [] known.args.seed known.with_seed-hasher.ensures.value in
+    let two = known.update-2.ensures.value secret ([] ++ first) known.args.seed one in
+    let small : length (([] ++ first) ++ second) < 2 ^ 64 =
+      omega only (length-append first second, known.ranges.first-length, known.ranges.second-length,
+        known.wide_words.address_space) in
+    known.digest.ensures.value secret (([] ++ first) ++ second) known.args.seed two small
+    ∙ digest-with_seed known.args.seed (first ++ second)

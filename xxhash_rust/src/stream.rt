@@ -1,0 +1,310 @@
+// Copyright 2026 The xxhash-rust-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The streaming hashers: a buffer of 256 bytes in front of the accumulators
+
+use crate::long::{INITIAL_ACC, accumulate, final_merge, scramble};
+use crate::oneshot::{xxh3_128_core, xxh3_64_core};
+use crate::secret::{DEFAULT_SECRET, custom_default_secret, put};
+use crate::words::{PRIME64_1, PRIME64_2, to128};
+use core::simd::prelude::*;
+use std::marker::Model;
+
+ghost { from Rattle.core.specs.Traits.Clone use Equal, always };
+
+/// `count` stripes of `bytes` from `at` on. The first is the stripe `stripes` of its block, and after the 16th of a
+/// block the accumulators are scrambled. Returns the accumulators and which stripe of its block the next one is.
+#[inline(always)]
+fn consume(acc: u64x8, stripes: usize, bytes: &[u8], at: usize, count: usize, secret: &[u8; 192]) -> (u64x8, usize)
+    requires { (at + 64 * count ≤ length bytes.now) × (stripes < 16) }
+    ensures { record { acc = result.0; n = result.1 } ≡ specs.run bytes.now at secret.now count (record { acc = acc; n = stripes }) }
+    ensures below { result.1 < 16 }
+{
+    let mut acc = acc;
+    let mut n = stripes;
+    let mut s = 0;
+    while s < count {
+        acc = accumulate(acc, bytes, at + 64 * s, secret, 8 * n);
+        n += 1;
+        if n == 16 {
+            acc = scramble(acc, secret);
+            n = 0;
+        }
+        s += 1;
+    }
+    (acc, n)
+}
+
+/// A hasher of XXH3 with any secret of 192 bytes and any seed. Contracts see it as `specs.Hasher`: after the bytes
+/// `seen`, it is `specs.holding secret seed seen`.
+#[derive(Drop)]
+pub struct Xxh3 {
+    acc: u64x8,
+    secret: [u8; 192],
+    /// The bytes after those in `acc`. What follows the first `kept` has no meaning.
+    buffer: [u8; 256],
+    kept: usize,
+    /// The 64 bytes before those kept, for the last stripe if fewer than 64 are kept
+    before: [u8; 64],
+    /// Which stripe of its block the next one is
+    stripes: usize,
+    /// How many bytes came, modulo 2^64
+    total: u64,
+    seed: u64,
+    ghost fits: { (kept ≤ 256) × (stripes < 16) },
+}
+
+impl Model for Xxh3 {
+    ghost Value = { specs.Hasher };
+    ghost Xxh3 = {
+        λ acc secret buffer kept before stripes total seed. record {
+            acc = acc; secret = secret; kept = take kept buffer; before = before; stripes = stripes; total = total;
+            seed = seed;
+        }
+    };
+}
+
+impl Clone for Xxh3 {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    #[inline]
+    fn clone(&self) -> Xxh3 {
+        Xxh3 {
+            acc: self.acc,
+            secret: self.secret,
+            buffer: self.buffer,
+            kept: self.kept,
+            before: self.before,
+            stripes: self.stripes,
+            total: self.total,
+            seed: self.seed,
+        }
+    }
+}
+
+impl Xxh3 {
+    #[inline]
+    fn with_custom_ops(seed: u64, secret: [u8; 192]) -> Xxh3
+        ensures { result ≡ specs.holding secret seed [] }
+    {
+        Xxh3 {
+            acc: u64x8::from_array(INITIAL_ACC),
+            secret,
+            buffer: [0; 256],
+            kept: 0,
+            before: [0; 64],
+            stripes: 0,
+            total: 0,
+            seed,
+        }
+    }
+
+    /// A hasher with the default secret and seed 0
+    #[inline]
+    pub fn new() -> Xxh3
+        ensures { result ≡ specs.holding specs.default_secret 0 [] }
+    {
+        Xxh3::with_custom_ops(0, DEFAULT_SECRET)
+    }
+
+    /// A hasher with this secret and seed 0, as `xxh3_64_with_secret`
+    #[inline]
+    pub fn with_secret(secret: [u8; 192]) -> Xxh3
+        ensures { result ≡ specs.holding secret 0 [] }
+    {
+        Xxh3::with_custom_ops(0, secret)
+    }
+
+    /// A hasher with this seed, as `xxh3_64_with_seed`
+    #[inline]
+    pub fn with_seed(seed: u64) -> Xxh3
+        ensures { result ≡ specs.holding (specs.derive_secret seed) seed [] }
+    {
+        Xxh3::with_custom_ops(seed, custom_default_secret(seed))
+    }
+
+    /// Forgets the bytes, and keeps the secret and the seed.
+    #[inline]
+    pub fn reset(&mut self)
+        ensures {
+            (secret seen : List ℕ) (seed : ℕ) → self.old ≡ specs.holding secret seed seen
+            → self.new ≡ specs.holding secret seed []
+        }
+    {
+        self.acc = u64x8::from_array(INITIAL_ACC);
+        self.kept = 0;
+        self.before = [0; 64];
+        self.stripes = 0;
+        self.total = 0;
+    }
+
+    /// Adds these bytes behind those that came before.
+    pub fn update(&mut self, input: &[u8])
+        ensures {
+            (secret seen : List ℕ) (seed : ℕ) → self.old ≡ specs.holding secret seed seen
+            → self.new ≡ specs.holding secret seed (seen ++ input.now)
+        }
+    {
+        self.total = self.total.wrapping_add(input.len() as u64);
+        let kept = self.kept;
+        if input.len() <= 256 - kept {
+            put(&mut self.buffer, kept, input);
+            self.kept = kept + input.len();
+            return;
+        }
+        let mut rest = input;
+        if kept != 0 {
+            let (first, others) = input.split_at(256 - kept);
+            put(&mut self.buffer, kept, first);
+            let (acc, stripes) = consume(self.acc, self.stripes, &self.buffer, 0, 4, &self.secret);
+            self.acc = acc;
+            self.stripes = stripes;
+            put(&mut self.before, 0, self.buffer.split_at(192).1);
+            rest = others;
+        }
+        // At least one byte stays, since the last stripe goes in with its own part of the secret.
+        let chunks = (rest.len() - 1) / 256;
+        let mut acc = self.acc;
+        let mut stripes = self.stripes;
+        let mut k = 0;
+        while k < chunks {
+            let (a, s) = consume(acc, stripes, rest, 256 * k, 4, &self.secret);
+            acc = a;
+            stripes = s;
+            k += 1;
+        }
+        self.acc = acc;
+        self.stripes = stripes;
+        if chunks != 0 {
+            put(&mut self.before, 0, rest.split_at(256 * chunks - 64).1.split_at(64).0);
+        }
+        let tail = rest.split_at(256 * chunks).1;
+        put(&mut self.buffer, 0, tail);
+        self.kept = tail.len();
+    }
+
+    /// The accumulators after every stripe, also the last
+    #[inline(always)]
+    fn last_acc(&self) -> u64x8
+        ensures {
+            (secret seen : List ℕ) (seed : ℕ) → self.now ≡ specs.holding secret seed seen → 240 < length seen
+            → result ≡ specs.long_acc seen secret
+        }
+    {
+        let kept = self.kept;
+        if kept >= 64 {
+            let (acc, _) = consume(self.acc, self.stripes, &self.buffer, 0, (kept - 1) / 64, &self.secret);
+            accumulate(acc, &self.buffer, kept - 64, &self.secret, 121)
+        } else {
+            let mut last = [0; 64];
+            put(&mut last, 0, self.before.split_at(kept).1);
+            put(&mut last, 64 - kept, self.buffer.split_at(kept).0);
+            accumulate(self.acc, &last, 0, &self.secret, 121)
+        }
+    }
+
+    /// XXH3-64 of all the bytes so far. The hasher stays as it is.
+    pub fn digest(&self) -> u64
+        ensures {
+            (secret seen : List ℕ) (seed : ℕ) → self.now ≡ specs.holding secret seed seen → length seen < 2 ^ 64
+            → result ≡ specs.stream_64 secret seed seen
+        }
+    {
+        if self.total > 240 {
+            final_merge(self.last_acc(), &self.secret, self.total.wrapping_mul(PRIME64_1), 11)
+        } else if self.seed > 0 {
+            xxh3_64_core(self.buffer.split_at(self.kept).0, &DEFAULT_SECRET, self.seed)
+        } else {
+            xxh3_64_core(self.buffer.split_at(self.kept).0, &self.secret, self.seed)
+        }
+    }
+
+    /// XXH3-128 of all the bytes so far. The hasher stays as it is.
+    pub fn digest128(&self) -> u128
+        ensures {
+            (secret seen : List ℕ) (seed : ℕ) → self.now ≡ specs.holding secret seed seen → length seen < 2 ^ 64
+            → result ≡ specs.stream_128 secret seed seen
+        }
+    {
+        if self.total > 240 {
+            let acc = self.last_acc();
+            to128(
+                final_merge(acc, &self.secret, self.total.wrapping_mul(PRIME64_1), 11),
+                final_merge(acc, &self.secret, !self.total.wrapping_mul(PRIME64_2), 117),
+            )
+        } else if self.seed > 0 {
+            xxh3_128_core(self.buffer.split_at(self.kept).0, &DEFAULT_SECRET, self.seed)
+        } else {
+            xxh3_128_core(self.buffer.split_at(self.kept).0, &self.secret, self.seed)
+        }
+    }
+}
+
+/// A hasher of XXH3 with the default secret and seed 0. After the bytes `seen`, contracts see it as
+/// `specs.holding specs.default_secret 0 seen`.
+#[derive(Drop)]
+pub struct Xxh3Default {
+    inner: Xxh3,
+}
+
+impl Model for Xxh3Default {
+    ghost Value = { specs.Hasher };
+    ghost Xxh3Default = { λ inner. inner };
+}
+
+impl Clone for Xxh3Default {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    #[inline]
+    fn clone(&self) -> Xxh3Default {
+        Xxh3Default { inner: self.inner.clone() }
+    }
+}
+
+impl Xxh3Default {
+    #[inline]
+    pub fn new() -> Xxh3Default
+        ensures { result ≡ specs.holding specs.default_secret 0 [] }
+    {
+        Xxh3Default { inner: Xxh3::new() }
+    }
+
+    #[inline]
+    pub fn reset(&mut self)
+        ensures { (seen : List ℕ) → self.old ≡ specs.holding specs.default_secret 0 seen → self.new ≡ specs.holding specs.default_secret 0 [] }
+    {
+        self.inner.reset();
+    }
+
+    #[inline]
+    pub fn update(&mut self, input: &[u8])
+        ensures {
+            (seen : List ℕ) → self.old ≡ specs.holding specs.default_secret 0 seen
+            → self.new ≡ specs.holding specs.default_secret 0 (seen ++ input.now)
+        }
+    {
+        self.inner.update(input);
+    }
+
+    #[inline]
+    pub fn digest(&self) -> u64
+        ensures {
+            (seen : List ℕ) → self.now ≡ specs.holding specs.default_secret 0 seen → length seen < 2 ^ 64
+            → result ≡ specs.xxh3_64 seen
+        }
+    {
+        self.inner.digest()
+    }
+
+    #[inline]
+    pub fn digest128(&self) -> u128
+        ensures {
+            (seen : List ℕ) → self.now ≡ specs.holding specs.default_secret 0 seen → length seen < 2 ^ 64
+            → result ≡ specs.xxh3_128 seen
+        }
+    {
+        self.inner.digest128()
+    }
+}

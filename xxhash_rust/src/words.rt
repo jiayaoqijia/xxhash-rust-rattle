@@ -1,0 +1,91 @@
+// Copyright 2026 The xxhash-rust-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Reading words, the products and the avalanches that every path of XXH3 uses
+
+use core::slice::copy_chunk_at;
+
+pub(crate) const PRIME32_1: u64 = 0x9E3779B1;
+pub(crate) const PRIME32_2: u64 = 0x85EBCA77;
+pub(crate) const PRIME32_3: u64 = 0xC2B2AE3D;
+pub(crate) const PRIME64_1: u64 = 0x9E3779B185EBCA87;
+pub(crate) const PRIME64_2: u64 = 0xC2B2AE3D27D4EB4F;
+pub(crate) const PRIME64_3: u64 = 0x165667B19E3779F9;
+pub(crate) const PRIME64_4: u64 = 0x85EBCA77C2B2AE63;
+pub(crate) const PRIME64_5: u64 = 0x27D4EB2F165667C5;
+pub(crate) const PRIME_MX1: u64 = 0x165667919E3779F9;
+pub(crate) const PRIME_MX2: u64 = 0x9FB21C651E98DF25;
+
+/// The 8 bytes from `at` on, the lowest first
+#[inline(always)]
+pub(crate) fn r64(bytes: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length bytes.now }
+    ensures { result ≡ specs.r64 bytes.now at }
+{
+    u64::from_le_bytes(copy_chunk_at::<u8, 8>(bytes, at))
+}
+
+/// The 4 bytes from `at` on, the lowest first
+#[inline(always)]
+pub(crate) fn r32(bytes: &[u8], at: usize) -> u64
+    requires { at + 4 ≤ length bytes.now }
+    ensures { result ≡ specs.r32 bytes.now at }
+{
+    u32::from_le_bytes(copy_chunk_at::<u8, 4>(bytes, at)) as u64
+}
+
+/// The lower and the higher half of the 128-bit product
+#[inline(always)]
+pub(crate) fn mul128(x: u64, y: u64) -> (u64, u64)
+    ensures low { result.0 ≡ x * y % 2 ^ 64 }
+    ensures high { result.1 ≡ x * y / 2 ^ 64 }
+{
+    x.carrying_mul(y, 0)
+}
+
+#[inline(always)]
+pub(crate) fn fold64(x: u64, y: u64) -> u64
+    ensures { result ≡ specs.fold64 x y }
+{
+    let (low, high) = mul128(x, y);
+    low ^ high
+}
+
+#[inline(always)]
+pub(crate) fn avalanche(x: u64) -> u64
+    ensures { result ≡ specs.avalanche x }
+{
+    let a = (x ^ (x >> 37)).wrapping_mul(PRIME_MX1);
+    a ^ (a >> 32)
+}
+
+#[inline(always)]
+pub(crate) fn avalanche_xxh64(x: u64) -> u64
+    ensures { result ≡ specs.avalanche_xxh64 x }
+{
+    let a = (x ^ (x >> 33)).wrapping_mul(PRIME64_2);
+    let b = (a ^ (a >> 29)).wrapping_mul(PRIME64_3);
+    b ^ (b >> 32)
+}
+
+#[inline(always)]
+pub(crate) fn bswap32(x: u32) -> u64
+    ensures { result ≡ specs.bswap32 x }
+{
+    u32::from_be_bytes(x.to_le_bytes()) as u64
+}
+
+#[inline(always)]
+pub(crate) fn bswap64(x: u64) -> u64
+    ensures { result ≡ specs.bswap64 x }
+{
+    u64::from_be_bytes(x.to_le_bytes())
+}
+
+/// A 128-bit result from its halves
+#[inline(always)]
+pub(crate) fn to128(low: u64, high: u64) -> u128
+    ensures { result ≡ specs.to128 low high }
+{
+    low as u128 + ((high as u128) << 64)
+}

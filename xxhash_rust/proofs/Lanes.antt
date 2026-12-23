@@ -1,0 +1,122 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The vector code of the long inputs computes what the loops of the specification compute, lane by lane.
+
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Simd use u64
+from Rattle.xxhash_rust.specs use
+    accumulate, add64, higher32, lanes_at, lower32, mul64, prime32_1, r64, round_scramble, swapped_at
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_or, length, replicate
+from std.List use List, [], zip_with, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A list of eight is the list of its eight elements.
+pub as8 : (l : List ℕ) → length l ≡ 8
+    → l ≡ [ get_or l 0 0, get_or l 1 0, get_or l 2 0, get_or l 3 0, get_or l 4 0, get_or l 5 0, get_or l 6 0,
+        get_or l 7 0 ]
+as8 [] e = absurd (omega e)
+as8 (a0 ∷ []) e = absurd (omega e)
+as8 (a0 ∷ a1 ∷ []) e = absurd (omega e)
+as8 (a0 ∷ a1 ∷ a2 ∷ []) e = absurd (omega e)
+as8 (a0 ∷ a1 ∷ a2 ∷ a3 ∷ []) e = absurd (omega e)
+as8 (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ []) e = absurd (omega e)
+as8 (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ []) e = absurd (omega e)
+as8 (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ []) e = absurd (omega e)
+as8 (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ a7 ∷ []) e = refl
+as8 (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ a7 ∷ a8 ∷ rest) e = absurd (omega e)
+
+list8 : {x0 x1 x2 x3 x4 x5 x6 x7 y0 y1 y2 y3 y4 y5 y6 y7 : ℕ}
+    → x0 ≡ y0 → x1 ≡ y1 → x2 ≡ y2 → x3 ≡ y3 → x4 ≡ y4 → x5 ≡ y5 → x6 ≡ y6 → x7 ≡ y7
+    → [ x0, x1, x2, x3, x4, x5, x6, x7 ] ≡ [ y0, y1, y2, y3, y4, y5, y6, y7 ]
+list8 e0 e1 e2 e3 e4 e5 e6 e7 = λ j. [ e0 j, e1 j, e2 j, e3 j, e4 j, e5 j, e6 j, e7 j ]
+
+-- ---- `accumulate`
+
+-- The product of the halves of the key
+abbrev product : ℕ → ℕ
+product k = u64.mul (u64.and k 4294967295) (u64.shr k 32)
+
+product-is : (k : ℕ) → product k ≡ mul64 (lower32 k) (higher32 k)
+product-is k = grind (bit_and-two-pow-sub-one 32 k)
+
+-- A lane whose pair is the next one: the spec adds the product first, and then the other word.
+lane_first : (a d s other d2 s2 other2 : ℕ) → d ≡ d2 → s ≡ s2 → other ≡ other2
+    → u64.add (u64.add a other) (product (u64.xor d s))
+      ≡ add64 (add64 a (mul64 (lower32 (bit_xor d2 s2)) (higher32 (bit_xor d2 s2)))) other2
+lane_first a d s other d2 s2 other2 p q r =
+    let k : ℕ = bit_xor d s in
+    let m : product k ≡ mul64 (lower32 k) (higher32 k) = product-is k in
+    let x : ℕ = mul64 (lower32 k) (higher32 k) in
+    let swap : ((a + other) % 2 ^ 64 + x) % 2 ^ 64 ≡ ((a + x) % 2 ^ 64 + other) % 2 ^ 64 = omega in
+    rw (← p, ← q, ← r) (grind (m, swap))
+
+-- A lane whose pair is the one before: the spec adds the other word first.
+lane_second : (a d s other d2 s2 other2 : ℕ) → d ≡ d2 → s ≡ s2 → other ≡ other2
+    → u64.add (u64.add a other) (product (u64.xor d s))
+      ≡ add64 (add64 a other2) (mul64 (lower32 (bit_xor d2 s2)) (higher32 (bit_xor d2 s2)))
+lane_second a d s other d2 s2 other2 p q r = rw (← p, ← q, ← r) (grind (product-is (bit_xor d s)))
+
+abbrev code_accumulate : (input : List ℕ) (at : ℕ) (secret : List ℕ) (offset : ℕ) (acc : List ℕ) → List ℕ
+code_accumulate input at secret offset acc =
+    let key : List ℕ = zip_with u64.xor (lanes_at input at) (lanes_at secret offset) in
+    zip_with u64.add (zip_with u64.add acc (swapped_at input at))
+      (zip_with u64.mul (zip_with u64.and key (replicate 8 4294967295)) (zip_with u64.shr key (replicate 8 32)))
+
+accumulate8 : (input : List ℕ) (at : ℕ) (secret : List ℕ) (offset a0 a1 a2 a3 a4 a5 a6 a7 : ℕ)
+    → code_accumulate input at secret offset [ a0, a1, a2, a3, a4, a5, a6, a7 ]
+      ≡ accumulate input at secret offset [ a0, a1, a2, a3, a4, a5, a6, a7 ]
+unfolding zip_with replicate
+accumulate8 input at secret offset a0 a1 a2 a3 a4 a5 a6 a7 =
+    let d : ℕ → ℕ = λ k. r64 input (at + 8 * k) in
+    let s : ℕ → ℕ = λ k. r64 secret (offset + 8 * k) in
+    let i0 : at ≡ at + 8 * 0 = omega in
+    let o0 : offset ≡ offset + 8 * 0 = omega in
+    list8
+      (lane_first a0 (r64 input at) (r64 secret offset) (r64 input (at + 8)) (d 0) (s 0) (d 1)
+        (ap (r64 input) i0) (ap (r64 secret) o0) refl)
+      (lane_second a1 (r64 input (at + 8)) (r64 secret (offset + 8)) (r64 input at) (d 1) (s 1) (d 0)
+        refl refl (ap (r64 input) i0))
+      (lane_first a2 (r64 input (at + 16)) (r64 secret (offset + 16)) (r64 input (at + 24)) (d 2) (s 2) (d 3)
+        refl refl refl)
+      (lane_second a3 (r64 input (at + 24)) (r64 secret (offset + 24)) (r64 input (at + 16)) (d 3) (s 3) (d 2)
+        refl refl refl)
+      (lane_first a4 (r64 input (at + 32)) (r64 secret (offset + 32)) (r64 input (at + 40)) (d 4) (s 4) (d 5)
+        refl refl refl)
+      (lane_second a5 (r64 input (at + 40)) (r64 secret (offset + 40)) (r64 input (at + 32)) (d 5) (s 5) (d 4)
+        refl refl refl)
+      (lane_first a6 (r64 input (at + 48)) (r64 secret (offset + 48)) (r64 input (at + 56)) (d 6) (s 6) (d 7)
+        refl refl refl)
+      (lane_second a7 (r64 input (at + 56)) (r64 secret (offset + 56)) (r64 input (at + 48)) (d 7) (s 7) (d 6)
+        refl refl refl)
+
+pub accumulate-lanes : (input : List ℕ) (at : ℕ) (secret : List ℕ) (offset : ℕ) (acc : List ℕ) → length acc ≡ 8
+    → code_accumulate input at secret offset acc ≡ accumulate input at secret offset acc
+accumulate-lanes input at secret offset acc eight =
+    subst (λ l. code_accumulate input at secret offset l ≡ accumulate input at secret offset l) (sym (as8 acc eight))
+      (accumulate8 input at secret offset (get_or acc 0 0) (get_or acc 1 0) (get_or acc 2 0) (get_or acc 3 0)
+        (get_or acc 4 0) (get_or acc 5 0) (get_or acc 6 0) (get_or acc 7 0))
+
+-- ---- `round_scramble`
+
+abbrev code_scramble : (secret : List ℕ) (acc : List ℕ) → List ℕ
+code_scramble secret acc =
+    zip_with u64.mul
+      (zip_with u64.xor (zip_with u64.xor acc (zip_with u64.shr acc (replicate 8 47))) (lanes_at secret (length secret - 64)))
+      (replicate 8 prime32_1)
+
+scramble8 : (secret : List ℕ) (a0 a1 a2 a3 a4 a5 a6 a7 : ℕ)
+    → code_scramble secret [ a0, a1, a2, a3, a4, a5, a6, a7 ] ≡ round_scramble secret [ a0, a1, a2, a3, a4, a5, a6, a7 ]
+unfolding zip_with replicate
+scramble8 secret a0 a1 a2 a3 a4 a5 a6 a7 =
+    let e : length secret - 64 ≡ length secret - 64 + 8 * 0 = omega in
+    let first : r64 secret (length secret - 64) ≡ r64 secret (length secret - 64 + 8 * 0) = ap (r64 secret) e in
+    list8 (grind (first)) refl refl refl refl refl refl refl
+
+pub scramble-lanes : (secret : List ℕ) (acc : List ℕ) → length acc ≡ 8
+    → code_scramble secret acc ≡ round_scramble secret acc
+scramble-lanes secret acc eight =
+    subst (λ l. code_scramble secret l ≡ round_scramble secret l) (sym (as8 acc eight))
+      (scramble8 secret (get_or acc 0 0) (get_or acc 1 0) (get_or acc 2 0) (get_or acc 3 0) (get_or acc 4 0)
+        (get_or acc 5 0) (get_or acc 6 0) (get_or acc 7 0))

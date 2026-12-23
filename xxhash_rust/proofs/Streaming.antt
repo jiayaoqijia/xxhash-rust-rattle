@@ -1,0 +1,252 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The stripes of a stream, one after the other, give what the blocks of the specification give. A stripe depends
+-- only on its own 64 bytes, so it can be read from the buffer, from the piece in hand, or from the whole input.
+
+from Prim.Native.Nat use bit_xor, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.xxhash_rust.crate.proofs.Loops use iter-add, iter-snoc
+from Rattle.xxhash_rust.specs use
+    Run, accumulate, accumulate_lane, add64, all_blocks, block_size, blocks, higher32, initial_acc, iter, last_round,
+    long_acc, lower32, mul64, r64, round_accumulate, round_scramble, run, run_step, stream_acc, stripe_step,
+    stripes_from, stripes_per_block
+from native.Bool use eqb
+from native.List use
+    drop, drop-append_of_le, drop-drop, drop-take, drop_left, get_or, length, length-drop, set, take, take-append_of_le,
+    take-take
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌++◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Pieces of lists
+
+abbrev pub slice : (l : List ℕ) (at count : ℕ) → List ℕ
+slice l at count = take count (drop at l)
+
+pub slice-inner : (l : List ℕ) (b n a m : ℕ) → a + m ≤ n → slice (slice l b n) a m ≡ slice l (b + a) m
+slice-inner l b n a m fits =
+    ap (take m) (drop-take a n (drop b l))
+    ∙ take-take m (n - a) (drop a (drop b l))
+    ∙ ap₂ (λ k x. take k x) {x = min m (n - a)} {y = m} (omega only fits) (drop-drop a b l)
+
+pub slice-front : (x y : List ℕ) (a m : ℕ) → a + m ≤ length x → slice (x ++ y) a m ≡ slice x a m
+slice-front x y a m fits =
+    ap (take m) (drop-append_of_le a x y (omega only fits))
+    ∙ take-append_of_le m (drop a x) y (omega only (fits, length-drop a x))
+
+pub slice-back : (x y : List ℕ) (a m : ℕ) → slice (x ++ y) (length x + a) m ≡ slice y a m
+slice-back x y a m = ap (take m) (sym (drop-drop a (length x) (x ++ y)) ∙ ap (drop a) (drop_left x y))
+
+-- ---- One stripe
+
+pub iter-cong : {A : Type 0} (f g : ℕ → A → A) (start count : ℕ)
+    → ((k : ℕ) → start ≤ k → k < start + count → (a : A) → f k a ≡ g k a)
+    → (a : A) → iter f start count a ≡ iter g start count a
+iter-cong f g start zero same a = refl
+iter-cong f g start (suc n) same a =
+    ap (iter f (suc start) n) (same start (omega only) (omega only) a)
+    ∙ iter-cong f g (suc start) n (λ k low high. same k (omega only low) (omega only high)) (g start a)
+
+-- A word of the stripe at `at` is a word of its 64 bytes.
+word-in : (x : List ℕ) (at i : ℕ) → i < 8 → r64 x (at + 8 * i) ≡ r64 (slice x at 64) (8 * i)
+word-in x at i small = ap of_little_endian (sym (slice-inner x at 64 (8 * i) 8 (omega only small)))
+
+-- Two stripes with the same bytes give the same accumulators.
+pub same-stripe : (x y : List ℕ) (a b : ℕ) (secret : List ℕ) (offset : ℕ) (acc : List ℕ)
+    → slice x a 64 ≡ slice y b 64 → accumulate x a secret offset acc ≡ accumulate y b secret offset acc
+same-stripe x y a b secret offset acc same =
+    iter-cong (accumulate_lane x a secret offset) (accumulate_lane y b secret offset) 0 8
+      (λ i low high acc2.
+        let word : r64 x (a + 8 * i) ≡ r64 y (b + 8 * i) =
+          word-in x a i (omega only high) ∙ ap (λ s. r64 s (8 * i)) same ∙ sym (word-in y b i (omega only high)) in
+        ap (λ lane. let value : ℕ = bit_xor lane (r64 secret (offset + 8 * i)) in
+            let swapped : List ℕ = set acc2 (bit_xor i 1) (add64 (get_or acc2 (bit_xor i 1) 0) lane) in
+            set swapped i (add64 (get_or swapped i 0) (mul64 (lower32 value) (higher32 value)))) word)
+      acc
+
+-- ---- A run of stripes is the stream's stripes
+
+abbrev mk : List ℕ → ℕ → Run
+mk a m = record { acc = a; n = m }
+
+split-run : (b : Bool) (x : List ℕ) (k : ℕ) (secret : List ℕ)
+    → cond b (mk (round_scramble secret x) 0) (mk x (k + 1)) ≡ mk (cond b (round_scramble secret x) x) (cond b 0 (k + 1))
+split-run true x k secret = refl
+split-run false x k secret = refl
+
+next-place : (j : ℕ) → eqb (j % 16 + 1) 16 ≡ eqb ((j + 1) % 16) 0
+next-place j = grind
+
+next-count : (j : ℕ) → cond (eqb (j % 16 + 1) 16) 0 (j % 16 + 1) ≡ (j + 1) % 16
+next-count j = grind
+
+-- One stripe of the run, from the same bytes as the stripe j of `input`
+run-one : (bytes : List ℕ) (at : ℕ) (secret input : List ℕ) (s j : ℕ) (r : Run) → r.n ≡ j % 16
+    → slice bytes (at + 64 * s) 64 ≡ slice input (64 * j) 64
+    → run_step bytes at secret s r ≡ mk (stripe_step input secret j r.acc) ((j + 1) % 16)
+run-one bytes at secret input s j r place same =
+    let next : accumulate bytes (at + 64 * s) secret (8 * r.n) r.acc ≡ accumulate input (64 * j) secret (8 * (j % 16)) r.acc =
+      same-stripe bytes input (at + 64 * s) (64 * j) secret (8 * r.n) r.acc same
+      ∙ ap (λ m. accumulate input (64 * j) secret (8 * m) r.acc) place in
+    split-run (eqb (r.n + 1) 16) (accumulate bytes (at + 64 * s) secret (8 * r.n) r.acc) r.n secret
+    ∙ ap (λ m. mk (cond (eqb (m + 1) 16) (round_scramble secret (accumulate bytes (at + 64 * s) secret (8 * r.n) r.acc))
+          (accumulate bytes (at + 64 * s) secret (8 * r.n) r.acc)) (cond (eqb (m + 1) 16) 0 (m + 1))) place
+    ∙ ap₂ (λ b x. mk (cond b (round_scramble secret x) x) (cond (eqb (j % 16 + 1) 16) 0 (j % 16 + 1)))
+        (next-place j) next
+    ∙ ap (λ m. mk (stripe_step input secret j r.acc) m) (next-count j)
+
+run-from : (bytes : List ℕ) (at : ℕ) (secret input : List ℕ) (count s j : ℕ) (r : Run) → r.n ≡ j % 16
+    → ((t : ℕ) → t < count → slice bytes (at + 64 * (s + t)) 64 ≡ slice input (64 * (j + t)) 64)
+    → iter (run_step bytes at secret) s count r
+      ≡ mk (iter (stripe_step input secret) j count r.acc) ((j + count) % 16)
+run-from bytes at secret input zero s j r place same = ap (λ m. mk r.acc m) (place ∙ ap (λ i. i % 16) (omega only))
+run-from bytes at secret input (suc count) s j r place same =
+    let first : slice bytes (at + 64 * s) 64 ≡ slice input (64 * j) 64 =
+      ap (λ i. slice bytes i 64) (omega only) ∙ same 0 (omega only) ∙ ap (λ i. slice input i 64) (omega only) in
+    let one = run-one bytes at secret input s j r place first in
+    ap (iter (run_step bytes at secret) (suc s) count) one
+    ∙ run-from bytes at secret input count (suc s) (suc j) (mk (stripe_step input secret j r.acc) ((j + 1) % 16))
+        (ap (λ i. i % 16) (omega only))
+        (λ t small. ap (λ i. slice bytes i 64) (omega only) ∙ same (suc t) (omega only small)
+          ∙ ap (λ i. slice input i 64) (omega only))
+    ∙ ap (λ m. mk (iter (stripe_step input secret) j (suc count) r.acc) (m % 16)) (omega only)
+
+-- `count` stripes of `bytes` from `at` on are the stripes from j on of `input`, if they have the same bytes.
+pub run-is : (bytes : List ℕ) (at : ℕ) (secret input : List ℕ) (count j : ℕ) (acc : List ℕ)
+    → slice bytes at (64 * count) ≡ slice input (64 * j) (64 * count)
+    → run bytes at secret count (mk acc (j % 16)) ≡ mk (iter (stripe_step input secret) j count acc) ((j + count) % 16)
+run-is bytes at secret input count j acc same =
+    run-from bytes at secret input count 0 j (mk acc (j % 16)) refl
+      (λ t small.
+        ap (λ i. slice bytes i 64) {x = at + 64 * (0 + t)} {y = at + 64 * t} (omega only)
+        ∙ sym (slice-inner bytes at (64 * count) (64 * t) 64 (omega only small))
+        ∙ ap (λ l. slice l (64 * t) 64) same
+        ∙ slice-inner input (64 * j) (64 * count) (64 * t) 64 (omega only small)
+        ∙ ap (λ i. slice input i 64) {x = 64 * j + 64 * t} {y = 64 * (j + t)} (omega only))
+
+-- ---- The stripes of the stream are the blocks of the specification
+
+size-is : (secret : List ℕ) → length secret ≡ 192 → block_size secret ≡ 1024
+size-is secret size = omega only (size)
+
+times-size : (secret : List ℕ) → length secret ≡ 192 → (q : ℕ) → q * block_size secret ≡ q * 1024
+times-size secret size q = ap (λ z. q * z) (size-is secret size)
+
+abbrev block_step : (input secret : List ℕ) (b : ℕ) (acc : List ℕ) → List ℕ
+block_step input secret b acc = round_scramble secret (round_accumulate input (b * block_size secret) secret acc)
+
+abbrev in_blocks : (input secret : List ℕ) (m : ℕ) → List ℕ
+in_blocks input secret m =
+    stripes_from input (m / 16 * block_size secret) secret (m % 16) (iter (block_step input secret) 0 (m / 16) initial_acc)
+
+step-false : (input secret : List ℕ) (k : ℕ) → length secret ≡ 192 → eqb ((k + 1) % 16) 0 ≡ false
+    → stripe_step input secret k (in_blocks input secret k) ≡ in_blocks input secret (suc k)
+step-false input secret k size e =
+    let q : suc k / 16 ≡ k / 16 = grind only (e) in
+    let r : suc k % 16 ≡ suc (k % 16) = grind only (e) in
+    let x = iter (block_step input secret) 0 (k / 16) initial_acc in
+    let at : 64 * k ≡ k / 16 * block_size secret + k % 16 * 64 = omega only (times-size secret size (k / 16)) in
+    let off : 8 * (k % 16) ≡ k % 16 * 8 = omega only in
+    ap (λ b. cond b (round_scramble secret (accumulate input (64 * k) secret (8 * (k % 16)) (in_blocks input secret k)))
+        (accumulate input (64 * k) secret (8 * (k % 16)) (in_blocks input secret k))) e
+    ∙ ap₂ (λ a o. accumulate input a secret o (in_blocks input secret k)) at off
+    ∙ ap (λ i. accumulate input (k / 16 * block_size secret + i * 64) secret (i * 8) (in_blocks input secret k))
+        {x = k % 16} {y = 0 + k % 16} (omega only)
+    ∙ sym (iter-snoc (λ n a. accumulate input (k / 16 * block_size secret + n * 64) secret (n * 8) a) 0 (k % 16) x)
+    ∙ ap₂ (λ qq rr. stripes_from input (qq * block_size secret) secret rr (iter (block_step input secret) 0 qq initial_acc))
+        (sym q) (sym r)
+
+step-true : (input secret : List ℕ) (k : ℕ) → length secret ≡ 192 → eqb ((k + 1) % 16) 0 ≡ true
+    → stripe_step input secret k (in_blocks input secret k) ≡ in_blocks input secret (suc k)
+step-true input secret k size e =
+    let q : suc k / 16 ≡ suc (k / 16) = grind only (e) in
+    let r : suc k % 16 ≡ 0 = grind only (e) in
+    let last : k % 16 ≡ 15 = grind only (e) in
+    let per : stripes_per_block secret ≡ suc 15 = omega only (size) in
+    let x = iter (block_step input secret) 0 (k / 16) initial_acc in
+    let base = k / 16 * block_size secret in
+    let lam : ℕ → List ℕ → List ℕ = λ n a. accumulate input (base + n * 64) secret (n * 8) a in
+    let at : 64 * k ≡ base + (0 + 15) * 64 = omega only (times-size secret size (k / 16), last) in
+    let off : 8 * (k % 16) ≡ (0 + 15) * 8 = omega only (last) in
+    let inner : in_blocks input secret k ≡ iter lam 0 15 x = ap (λ i. iter lam 0 i x) last in
+    ap (λ b. cond b (round_scramble secret (accumulate input (64 * k) secret (8 * (k % 16)) (in_blocks input secret k)))
+        (accumulate input (64 * k) secret (8 * (k % 16)) (in_blocks input secret k))) e
+    ∙ ap (round_scramble secret)
+        (ap₂ (λ a o. accumulate input a secret o (in_blocks input secret k)) at off
+          ∙ ap (accumulate input (base + (0 + 15) * 64) secret ((0 + 15) * 8)) inner
+          ∙ sym (iter-snoc lam 0 15 x)
+          ∙ ap (λ c. iter lam 0 c x) (sym per))
+    ∙ ap (λ i. block_step input secret i x) {x = k / 16} {y = 0 + k / 16} (omega only)
+    ∙ sym (iter-snoc (block_step input secret) 0 (k / 16) initial_acc)
+    ∙ ap₂ (λ qq rr. stripes_from input (qq * block_size secret) secret rr (iter (block_step input secret) 0 qq initial_acc))
+        (sym q) (sym r)
+
+step-any : (input secret : List ℕ) (k : ℕ) → length secret ≡ 192 → (b : Bool) → eqb ((k + 1) % 16) 0 ≡ b
+    → stripe_step input secret k (in_blocks input secret k) ≡ in_blocks input secret (suc k)
+step-any input secret k size true e = step-true input secret k size e
+step-any input secret k size false e = step-false input secret k size e
+
+pub stream-blocks : (input secret : List ℕ) → length secret ≡ 192 → (m : ℕ)
+    → stream_acc input secret m ≡ in_blocks input secret m
+stream-blocks input secret size zero = refl
+stream-blocks input secret size (suc k) =
+    iter-snoc (stripe_step input secret) 0 k initial_acc
+    ∙ ap (λ i. stripe_step input secret i (stream_acc input secret k)) {x = 0 + k} {y = k} (omega only)
+    ∙ ap (stripe_step input secret k) (stream-blocks input secret size k)
+    ∙ step-any input secret k size (eqb ((k + 1) % 16) 0) refl
+
+-- The specification's accumulators are those after all stripes but the last, and the last.
+pub long-stream : (input secret : List ℕ) → length secret ≡ 192
+    → long_acc input secret
+      ≡ accumulate input (length input - 64) secret (length secret - 71) (stream_acc input secret ((length input - 1) / 64))
+long-stream input secret size =
+    let m = (length input - 1) / 64 in
+    let bs : block_size secret ≡ 1024 = size-is secret size in
+    let qb : blocks input secret ≡ (length input - 1) / 1024 = ap (λ z. (length input - 1) / z) bs in
+    let q : m / 16 ≡ blocks input secret = omega only (qb) in
+    let start : blocks input secret * block_size secret ≡ (length input - 1) / 1024 * 1024 =
+      times-size secret size (blocks input secret) ∙ ap (λ z. z * 1024) qb in
+    let r : m % 16 ≡ (length input - blocks input secret * block_size secret - 1) / 64 = omega only (start) in
+    ap (accumulate input (length input - 64) secret (length secret - 71))
+      (ap₂ (λ qq rr. stripes_from input (qq * block_size secret) secret rr (iter (block_step input secret) 0 qq initial_acc))
+          (sym q) (sym r)
+        ∙ sym (stream-blocks input secret size m))
+
+-- ---- Runs one after the other
+
+run-shift : (bytes : List ℕ) (at at2 : ℕ) (secret : List ℕ) (i i2 count : ℕ) (r : Run) → at + 64 * i ≡ at2 + 64 * i2
+    → iter (run_step bytes at secret) i count r ≡ iter (run_step bytes at2 secret) i2 count r
+run-shift bytes at at2 secret i i2 zero r same = refl
+run-shift bytes at at2 secret i i2 (suc count) r same =
+    let one : run_step bytes at secret i r ≡ run_step bytes at2 secret i2 r =
+      ap (λ p. let next : List ℕ = accumulate bytes p secret (8 * r.n) r.acc in
+          cond (eqb (r.n + 1) 16) (mk (round_scramble secret next) 0) (mk next (r.n + 1))) same in
+    ap (iter (run_step bytes at secret) (suc i) count) one
+    ∙ run-shift bytes at at2 secret (suc i) (suc i2) count (run_step bytes at2 secret i2 r) (omega only same)
+
+-- The chunk k of 256 bytes after the chunks before it
+pub run-more : (bytes : List ℕ) (secret : List ℕ) (k : ℕ) (r0 r : Run)
+    → r ≡ run bytes 0 secret (4 * k) r0 → run bytes (256 * k) secret 4 r ≡ run bytes 0 secret (4 * (k + 1)) r0
+run-more bytes secret k r0 r is =
+    ap (run bytes (256 * k) secret 4) is
+    ∙ run-shift bytes (256 * k) 0 secret 0 (0 + 4 * k) 4 (run bytes 0 secret (4 * k) r0) (omega only)
+    ∙ sym (iter-add (run_step bytes 0 secret) 0 (4 * k) 4 r0)
+    ∙ ap (λ c. run bytes 0 secret c r0) {x = 4 * k + 4} {y = 4 * (k + 1)} (omega only)
+
+-- The stripes of a stream don't depend on what comes after them.
+pub stream-front : (x y secret : List ℕ) (m : ℕ) → 64 * m ≤ length x → stream_acc (x ++ y) secret m ≡ stream_acc x secret m
+stream-front x y secret m fits =
+    iter-cong (stripe_step (x ++ y) secret) (stripe_step x secret) 0 m
+      (λ k low high a.
+        ap (λ z. cond (eqb ((k + 1) % 16) 0) (round_scramble secret z) z)
+          (same-stripe (x ++ y) x (64 * k) (64 * k) secret (8 * (k % 16)) a
+            (slice-front x y (64 * k) 64 (omega only (high, fits)))))
+      initial_acc
+
+-- More stripes of a stream
+pub stream-more : (input secret : List ℕ) (j count : ℕ)
+    → iter (stripe_step input secret) j count (stream_acc input secret j) ≡ stream_acc input secret (j + count)
+stream-more input secret j count =
+    ap (λ s. iter (stripe_step input secret) s count (stream_acc input secret j)) {x = j} {y = 0 + j} (omega only)
+    ∙ sym (iter-add (stripe_step input secret) 0 j count initial_acc)

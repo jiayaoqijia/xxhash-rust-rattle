@@ -1,0 +1,12 @@
+{
+  "name": "xxhash-rust-rattle",
+  "version": "0.1.0",
+  "description": "Use xxhash-rust-rattle, the hash functions XXH3-64 and XXH3-128 (the crate xxhash-rust 0.8.21) with proofs, for Rattle.",
+  "author": {
+    "name": "jiayaoqijia",
+    "url": "https://github.com/jiayaoqijia"
+  },
+  "license": "GPL-3.0-only",
+  "homepage": "https://github.com/jiayaoqijia/xxhash-rust-rattle",
+  "repository": "https://github.com/jiayaoqijia/xxhash-rust-rattle"
+}

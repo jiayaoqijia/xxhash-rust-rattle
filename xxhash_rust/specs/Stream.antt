@@ -1,0 +1,67 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What a streaming hasher holds after some bytes, whatever pieces they came in.
+--
+-- A hasher keeps the bytes after the last full chunk of 256 bytes, or that chunk itself if nothing follows it: the
+-- last stripe must be hashed with its own part of the secret. The stripes before go into the accumulators in order,
+-- the stripe j with the secret from 8 * (j % 16) on, and the accumulators are scrambled after each 16th stripe. That
+-- is what the specification does in blocks of 16 stripes when the secret has 192 bytes, as `proofs/Streaming.antt`
+-- shows.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.xxhash_rust.specs.Xxh3 use
+    accumulate, default_secret, h128_long, h64_long, initial_acc, iter, round_scramble, xxh3_128_core, xxh3_64_core
+from native.Bool use eqb, ltb
+from native.List use drop, length, replicate, take
+from std.Bool use cond
+from std.List use List
+
+-- The fields of a hasher, as its contracts see them
+pub record Hasher : Type 0 where
+  pub acc : List ℕ
+  pub secret : List ℕ
+  pub kept : List ℕ
+  pub before : List ℕ
+  pub stripes : ℕ
+  pub total : ℕ
+  pub seed : ℕ
+
+-- The stripe j of the input, and the scramble after the last of a block of 16
+abbrev pub stripe_step : (input secret : List ℕ) (j : ℕ) (acc : List ℕ) → List ℕ
+stripe_step input secret j acc =
+    let next : List ℕ = accumulate input (64 * j) secret (8 * (j % 16)) acc in
+    cond (eqb ((j + 1) % 16) 0) (round_scramble secret next) next
+
+-- The accumulators after the first `count` stripes
+abbrev pub stream_acc : (input secret : List ℕ) (count : ℕ) → List ℕ
+stream_acc input secret count = iter (stripe_step input secret) 0 count initial_acc
+
+-- How many chunks of 256 bytes are in the accumulators
+abbrev pub taken : List ℕ → ℕ
+taken seen = (length seen - 1) / 256
+
+-- A hasher with this secret and seed that has got the bytes `seen`. `before` is the 64 bytes in front of those kept,
+-- if anything is in front of them.
+unfoldable pub holding : (secret : List ℕ) (seed : ℕ) (seen : List ℕ) → Hasher
+holding secret seed seen = record {
+  acc = stream_acc seen secret (4 * taken seen);
+  secret = secret;
+  kept = drop (256 * taken seen) seen;
+  before = cond (ltb 256 (length seen)) (take 64 (drop (256 * taken seen - 64) seen)) (replicate 64 0);
+  stripes = 4 * taken seen % 16;
+  total = length seen % 2 ^ 64;
+  seed = seed;
+}
+
+-- What `digest` gives for these bytes: as `xxh3_64_with_seed` for a hasher made with a seed, and as
+-- `xxh3_64_with_secret` for one made with a secret, whose seed is 0.
+abbrev pub stream_64 : (secret : List ℕ) (seed : ℕ) (seen : List ℕ) → ℕ
+stream_64 secret seed seen =
+    cond (ltb 240 (length seen)) (h64_long seen secret)
+      (cond (ltb 0 seed) (xxh3_64_core seen default_secret seed) (xxh3_64_core seen secret seed))
+
+abbrev pub stream_128 : (secret : List ℕ) (seed : ℕ) (seen : List ℕ) → ℕ
+stream_128 secret seed seen =
+    cond (ltb 240 (length seen)) (h128_long seen secret)
+      (cond (ltb 0 seed) (xxh3_128_core seen default_secret seed) (xxh3_128_core seen secret seed))

@@ -1,0 +1,21 @@
+// Copyright 2026 The xxhash-rust-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! XXH3-64 and XXH3-128, proved to compute what the xxHash specification defines, with the interface of the Rust
+//! crate `xxhash-rust`
+//!
+//! `specs/Xxh3.antt` is that definition. Nothing here panics, except where a secret is too short, and everything
+//! ends.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod long;
+mod mid;
+mod oneshot;
+mod secret;
+mod short;
+mod stream;
+mod words;
+
+pub mod xxh3;

@@ -1,0 +1,62 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The definition in specs/Xxh3.antt, without any of the code, gives results that the authors of xxHash published in
+-- tests/sanity_test_vectors.h: the proof checker computes them. The input is the test buffer of their sanity check,
+-- and the lengths take each path of the definition: 0, 1 to 3, 4 to 8, 9 to 16, 17 to 128, 129 to 240 bytes, and
+-- above 240.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.xxhash_rust.specs.Xxh3 use to128, xxh3_128, xxh3_64
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- The highest byte of 2654435761 * 11400714785074694797 ^ i, for i below `count`
+abbrev buffer_from : (generator count : ℕ) → List ℕ
+buffer_from _ zero = []
+buffer_from generator (suc count) = generator / 2 ^ 56 ∷ buffer_from (generator * 11400714785074694797 % 2 ^ 64) count
+
+abbrev buffer : ℕ → List ℕ
+buffer count = buffer_from 2654435761 count
+
+pub xxh3_64-empty : xxh3_64 (buffer 0) ≡ 3244421341483603138
+xxh3_64-empty = refl
+
+pub xxh3_128-empty : xxh3_128 (buffer 0) ≡ to128 6918025063187695999 11072670137173121240
+xxh3_128-empty = refl
+
+pub xxh3_64-one : xxh3_64 (buffer 1) ≡ 14144645293874801883
+xxh3_64-one = refl
+
+pub xxh3_128-one : xxh3_128 (buffer 1) ≡ to128 14144645293874801883 12019366968424402794
+xxh3_128-one = refl
+
+pub xxh3_64-six : xxh3_64 (buffer 6) ≡ 2861310256874353445
+xxh3_64-six = refl
+
+pub xxh3_128-six : xxh3_128 (buffer 6) ≡ to128 4499159515316604870 588562026694103338
+xxh3_128-six = refl
+
+pub xxh3_64-twelve : xxh3_64 (buffer 12) ≡ 12039206956972079079
+xxh3_64-twelve = refl
+
+pub xxh3_128-twelve : xxh3_128 (buffer 12) ≡ to128 439691569251392217 7944065586697349912
+xxh3_128-twelve = refl
+
+pub xxh3_64-hundred : xxh3_64 (buffer 100) ≡ 10650332809526069311
+xxh3_64-hundred = refl
+
+pub xxh3_128-hundred : xxh3_128 (buffer 100) ≡ to128 6902825134782882934 11191638966416381326
+xxh3_128-hundred = refl
+
+pub xxh3_64-two-hundred : xxh3_64 (buffer 200) ≡ 13680991776777158712
+xxh3_64-two-hundred = refl
+
+pub xxh3_128-two-hundred : xxh3_128 (buffer 200) ≡ to128 16935240060416192346 16676816741675926585
+xxh3_128-two-hundred = refl
+
+pub xxh3_64-long : xxh3_64 (buffer 241) ≡ 14242134560904253022
+xxh3_64-long = refl
+
+pub xxh3_128-long : xxh3_128 (buffer 241) ≡ to128 14242134560904253022 11072115966359881287
+xxh3_128-long = refl

@@ -1,0 +1,139 @@
+// Copyright 2026 The xxhash-rust-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Inputs above 240 bytes: stripes of 64 bytes go into eight accumulators, one vector of eight 64-bit lanes.
+
+use crate::words::{
+    PRIME32_1, PRIME32_2, PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME64_5, avalanche, fold64, r64,
+    to128,
+};
+use core::simd::prelude::*;
+
+pub(crate) const INITIAL_ACC: [u64; 8] =
+    [PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1];
+
+/// Eight words from `at` on
+#[inline(always)]
+fn lanes(bytes: &[u8], at: usize) -> u64x8
+    requires { at + 64 ≤ length bytes.now }
+    ensures { result ≡ specs.lanes_at bytes.now at }
+{
+    u64x8::from_array([
+        r64(bytes, at),
+        r64(bytes, at + 8),
+        r64(bytes, at + 16),
+        r64(bytes, at + 24),
+        r64(bytes, at + 32),
+        r64(bytes, at + 40),
+        r64(bytes, at + 48),
+        r64(bytes, at + 56),
+    ])
+}
+
+/// The same words, each pair of neighbours swapped
+#[inline(always)]
+fn swapped_lanes(bytes: &[u8], at: usize) -> u64x8
+    requires { at + 64 ≤ length bytes.now }
+    ensures { result ≡ specs.swapped_at bytes.now at }
+{
+    u64x8::from_array([
+        r64(bytes, at + 8),
+        r64(bytes, at),
+        r64(bytes, at + 24),
+        r64(bytes, at + 16),
+        r64(bytes, at + 40),
+        r64(bytes, at + 32),
+        r64(bytes, at + 56),
+        r64(bytes, at + 48),
+    ])
+}
+
+/// `accumulate(stripe, secretOffset)` for the stripe at `at`, in all eight lanes at once
+#[inline(always)]
+pub(crate) fn accumulate(acc: u64x8, input: &[u8], at: usize, secret: &[u8], offset: usize) -> u64x8
+    requires { (at + 64 ≤ length input.now) × (offset + 64 ≤ length secret.now) }
+    ensures { result ≡ specs.accumulate input.now at secret.now offset acc }
+{
+    let key = lanes(input, at) ^ lanes(secret, offset);
+    let product = (key & u64x8::splat(0xFFFF_FFFF)) * (key >> u64x8::splat(32));
+    acc + swapped_lanes(input, at) + product
+}
+
+/// `round_scramble()` with the last 64 bytes of the secret
+#[inline(always)]
+pub(crate) fn scramble(acc: u64x8, secret: &[u8]) -> u64x8
+    requires { 64 ≤ length secret.now }
+    ensures { result ≡ specs.round_scramble secret.now acc }
+{
+    (acc ^ (acc >> u64x8::splat(47)) ^ lanes(secret, secret.len() - 64)) * u64x8::splat(PRIME32_1)
+}
+
+/// `count` stripes from `at` on, with the secret from 0 on
+#[inline(always)]
+pub(crate) fn stripes(acc: u64x8, input: &[u8], at: usize, secret: &[u8], count: usize) -> u64x8
+    requires { (at + 64 * count ≤ length input.now) × (8 * count + 64 ≤ length secret.now) }
+    ensures { result ≡ specs.stripes_from input.now at secret.now count acc }
+{
+    let mut acc = acc;
+    let mut k = 0;
+    while k < count {
+        acc = accumulate(acc, input, at + k * 64, secret, k * 8);
+        k += 1;
+    }
+    acc
+}
+
+/// The accumulators after all blocks, the last block and the last stripe
+#[inline(always)]
+fn long_acc(input: &[u8], secret: &[u8]) -> u64x8
+    requires { (240 < length input.now) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.long_acc input.now secret.now }
+{
+    let n = input.len();
+    let per_block = (secret.len() - 64) / 8;
+    let blocks = (n - 1) / 64 / per_block;
+    let mut acc = u64x8::from_array(INITIAL_ACC);
+    let mut b = 0;
+    while b < blocks {
+        acc = scramble(stripes(acc, input, b * per_block * 64, secret, per_block), secret);
+        b += 1;
+    }
+    let start = blocks * per_block * 64;
+    let full = (n - start - 1) / 64;
+    accumulate(stripes(acc, input, start, secret, full), input, n - 64, secret, secret.len() - 71)
+}
+
+/// `finalMerge(init, offset)`
+#[inline(always)]
+pub(crate) fn final_merge(acc: u64x8, secret: &[u8], init: u64, offset: usize) -> u64
+    requires { offset + 64 ≤ length secret.now }
+    ensures { result ≡ specs.final_merge acc secret.now init offset }
+{
+    let a = acc.to_array();
+    let r = init.wrapping_add(fold64(a[0] ^ r64(secret, offset), a[1] ^ r64(secret, offset + 8)));
+    let r = r.wrapping_add(fold64(a[2] ^ r64(secret, offset + 16), a[3] ^ r64(secret, offset + 24)));
+    let r = r.wrapping_add(fold64(a[4] ^ r64(secret, offset + 32), a[5] ^ r64(secret, offset + 40)));
+    let r = r.wrapping_add(fold64(a[6] ^ r64(secret, offset + 48), a[7] ^ r64(secret, offset + 56)));
+    avalanche(r)
+}
+
+#[inline(never)]
+pub(crate) fn h64_long(input: &[u8], secret: &[u8]) -> u64
+    requires { (240 < length input.now) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h64_long input.now secret.now }
+{
+    final_merge(long_acc(input, secret), secret, (input.len() as u64).wrapping_mul(PRIME64_1), 11)
+}
+
+#[inline(never)]
+pub(crate) fn h128_long(input: &[u8], secret: &[u8]) -> u128
+    requires { (240 < length input.now) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h128_long input.now secret.now }
+{
+    let acc = long_acc(input, secret);
+    let n = input.len() as u64;
+    to128(
+        final_merge(acc, secret, n.wrapping_mul(PRIME64_1), 11),
+        final_merge(acc, secret, !n.wrapping_mul(PRIME64_2), secret.len() - 75),
+    )
+}

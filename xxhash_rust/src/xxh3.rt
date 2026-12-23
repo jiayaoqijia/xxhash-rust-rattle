@@ -1,0 +1,10 @@
+// Copyright 2026 The xxhash-rust-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! XXH3, at the path where the Rust crate has it: `xxhash_rust::xxh3`
+
+pub use crate::oneshot::{
+    xxh3_128, xxh3_128_with_secret, xxh3_128_with_seed, xxh3_64, xxh3_64_with_secret, xxh3_64_with_seed,
+};
+pub use crate::secret::{DEFAULT_SECRET, DEFAULT_SECRET_SIZE, SECRET_SIZE_MIN};
+pub use crate::stream::{Xxh3, Xxh3Default};

@@ -1,0 +1,119 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What each loop keeps, and why it ends.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.xxhash_rust.crate.given use
+    long-long_acc-given, long-stripes-given, mid-h128_129to240-given, mid-h128_17to128-given,
+    mid-h64_129to240-given, mid-h64_17to128-given, secret-custom_default_secret-given, stream-consume-given,
+    stream-impl-Xxh3-update-given
+from Rattle.xxhash_rust.specs use
+    Accs, add64, avalanche, block_size, blocks, derive_from, down128, down64, initial_acc, iter, mix_step, mix_two,
+    mul64, prime64_1, round_accumulate, round_scramble, rounds17, run, run_step, stripes_from, stripes_per_block
+from native.List use length, take
+from std.Path use ◌≡◌
+
+abbrev pub mid-h64_17to128 {𝓁} : mid-h64_17to128-given {𝓁, _}
+mid-h64_17to128 = record {
+  loop-i = λ now.
+    (now.n ≡ length now.input.now) × (now.i ≤ rounds17 now.n)
+    × (down64 now.input.now now.secret.now now.seed now.i now.acc
+        ≡ down64 now.input.now now.secret.now now.seed (rounds17 now.n) (mul64 now.n prime64_1));
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub mid-h128_17to128 {𝓁} : mid-h128_17to128-given {𝓁, _}
+mid-h128_17to128 = record {
+  loop-i = λ now.
+    (now.n ≡ length now.input.now) × (now.i ≤ rounds17 now.n)
+    × (down128 now.input.now now.secret.now now.seed now.i (record { a0 = now.a0; a1 = now.a1 })
+        ≡ down128 now.input.now now.secret.now now.seed (rounds17 now.n)
+            (record { a0 = mul64 now.n prime64_1; a1 = 0 }));
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub mid-h64_129to240 {𝓁} : mid-h64_129to240-given {𝓁, _}
+mid-h64_129to240 = record {
+  loop-i = λ now.
+    (now.n ≡ length now.input.now) × (now.i ≤ 8)
+    × (now.acc ≡ iter (λ i acc. add64 acc (mix_step now.input.now (i * 16) now.secret.now (i * 16) now.seed)) 0 now.i
+        (mul64 now.n prime64_1));
+  loop-i-measure = λ now. 8 - now.i;
+  loop-j = λ now.
+    (now.n ≡ length now.input.now) × (now.chunks ≡ now.n / 16) × (8 ≤ now.j) × (now.j ≤ now.chunks)
+    × (now.acc
+        ≡ iter (λ i acc. add64 acc (mix_step now.input.now (i * 16) now.secret.now ((i - 8) * 16 + 3) now.seed)) 8
+            (now.j - 8)
+            (avalanche
+              (iter (λ i acc. add64 acc (mix_step now.input.now (i * 16) now.secret.now (i * 16) now.seed)) 0 8
+                (mul64 now.n prime64_1))));
+  loop-j-measure = λ now. now.chunks - now.j;
+}
+
+abbrev pub mid-h128_129to240 {𝓁} : mid-h128_129to240-given {𝓁, _}
+mid-h128_129to240 = record {
+  loop-i = λ now.
+    (now.n ≡ length now.input.now) × (now.i ≤ 4)
+    × (record { a0 = now.a0; a1 = now.a1 }
+        ≡ iter (λ i acc. mix_two now.input.now (i * 32) (i * 32 + 16) now.secret.now (i * 32) now.seed acc) 0 now.i
+            (record { a0 = mul64 now.n prime64_1; a1 = 0 }));
+  loop-i-measure = λ now. 4 - now.i;
+  loop-j = λ now.
+    (now.n ≡ length now.input.now) × (now.chunks ≡ now.n / 32) × (4 ≤ now.j) × (now.j ≤ now.chunks)
+    × (record { a0 = now.a0; a1 = now.a1 }
+        ≡ iter (λ i acc. mix_two now.input.now (i * 32) (i * 32 + 16) now.secret.now ((i - 4) * 32 + 3) now.seed acc) 4
+            (now.j - 4)
+            (let first : Accs =
+              iter (λ i acc. mix_two now.input.now (i * 32) (i * 32 + 16) now.secret.now (i * 32) now.seed acc) 0 4
+                (record { a0 = mul64 now.n prime64_1; a1 = 0 }) in
+             record { a0 = avalanche first.a0; a1 = avalanche first.a1 }));
+  loop-j-measure = λ now. now.chunks - now.j;
+}
+
+abbrev pub long-stripes {𝓁} : long-stripes-given {𝓁, _}
+long-stripes = record {
+  loop-k = λ now.
+    (now.k ≤ now.count) × (now.acc ≡ stripes_from now.input.now now.at now.secret.now now.k now.args.acc);
+  loop-k-measure = λ now. now.count - now.k;
+}
+
+abbrev pub long-long_acc {𝓁} : long-long_acc-given {𝓁, _}
+long-long_acc = record {
+  loop-b = λ now.
+    (now.n ≡ length now.input.now) × (now.per_block ≡ stripes_per_block now.secret.now)
+    × (now.blocks ≡ blocks now.input.now now.secret.now)
+    × (now.b ≤ now.blocks)
+    × (now.acc
+        ≡ iter (λ b a. round_scramble now.secret.now (round_accumulate now.input.now (b * block_size now.secret.now)
+            now.secret.now a)) 0 now.b initial_acc);
+  loop-b-measure = λ now. now.blocks - now.b;
+}
+
+abbrev pub secret-custom_default_secret {𝓁} : secret-custom_default_secret-given {𝓁, _}
+secret-custom_default_secret = record {
+  loop-i = λ now.
+    (now.i ≤ 12) × (length now.result ≡ 192) × (take (16 * now.i) now.result ≡ derive_from now.seed 0 now.i);
+  loop-i-measure = λ now. 12 - now.i;
+}
+
+abbrev pub stream-consume {𝓁} : stream-consume-given {𝓁, _}
+stream-consume = record {
+  loop-s = λ now.
+    (now.s ≤ now.count) × (now.n < 16)
+    × (record { acc = now.acc; n = now.n }
+        ≡ run now.bytes.now now.at now.secret.now now.s (record { acc = now.args.acc; n = now.args.stripes }));
+  loop-s-measure = λ now. now.count - now.s;
+}
+
+abbrev pub stream-impl-Xxh3-update {𝓁} : stream-impl-Xxh3-update-given {𝓁, _}
+stream-impl-Xxh3-update = record {
+  loop-k = λ now.
+    (now.k ≤ now.chunks) × (now.stripes < 16) × (now.chunks ≡ (length now.rest.now - 1) / 256)
+    × (record { acc = now.acc; n = now.stripes }
+        ≡ run now.rest.now 0 now.fields_of-self.secret (4 * now.k) (record { acc = now.acc-initial; n = now.stripes-initial }));
+  loop-k-measure = λ now. now.chunks - now.k;
+}

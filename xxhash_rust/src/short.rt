@@ -1,0 +1,159 @@
+// Copyright 2026 The xxhash-rust-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Inputs of 0 to 16 bytes
+
+use crate::words::{
+    PRIME32_2, PRIME64_1, PRIME64_2, PRIME_MX2, avalanche, avalanche_xxh64, bswap32, bswap64, fold64, mul128, r32,
+    r64, to128,
+};
+
+#[inline(always)]
+fn h64_empty(secret: &[u8], seed: u64) -> u64
+    requires { 136 ≤ length secret.now }
+    ensures { result ≡ specs.h64_empty secret.now seed }
+{
+    avalanche_xxh64(seed ^ r64(secret, 56) ^ r64(secret, 64))
+}
+
+#[inline(always)]
+fn h128_empty(secret: &[u8], seed: u64) -> u128
+    requires { 136 ≤ length secret.now }
+    ensures { result ≡ specs.h128_empty secret.now seed }
+{
+    to128(
+        avalanche_xxh64(seed ^ r64(secret, 64) ^ r64(secret, 72)),
+        avalanche_xxh64(seed ^ r64(secret, 80) ^ r64(secret, 88)),
+    )
+}
+
+/// The last byte, the length, the first byte and the middle byte, from the lowest
+#[inline(always)]
+fn combined(input: &[u8]) -> u32
+    requires { (1 ≤ length input.now) × (length input.now ≤ 3) }
+    ensures { result ≡ specs.combined input.now }
+{
+    let n = input.len();
+    (input[n - 1] as u32) | ((n as u32) << 8) | ((input[0] as u32) << 16) | ((input[n / 2] as u32) << 24)
+}
+
+#[inline(always)]
+fn h64_1to3(input: &[u8], secret: &[u8], seed: u64) -> u64
+    requires { (1 ≤ length input.now) × (length input.now ≤ 3) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h64_1to3 input.now secret.now seed }
+{
+    avalanche_xxh64((r32(secret, 0) ^ r32(secret, 4)).wrapping_add(seed) ^ combined(input) as u64)
+}
+
+#[inline(always)]
+fn h128_1to3(input: &[u8], secret: &[u8], seed: u64) -> u128
+    requires { (1 ≤ length input.now) × (length input.now ≤ 3) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h128_1to3 input.now secret.now seed }
+{
+    let c = combined(input);
+    let low = (r32(secret, 0) ^ r32(secret, 4)).wrapping_add(seed) ^ c as u64;
+    let swapped = u32::from_be_bytes(c.to_le_bytes());
+    let high = (r32(secret, 8) ^ r32(secret, 12)).wrapping_sub(seed) ^ swapped.rotate_left(13) as u64;
+    to128(avalanche_xxh64(low), avalanche_xxh64(high))
+}
+
+#[inline(always)]
+fn modified_seed(seed: u64) -> u64
+    ensures { result ≡ specs.modified_seed seed }
+{
+    seed ^ (bswap32((seed % 0x1_0000_0000) as u32) << 32)
+}
+
+#[inline(always)]
+fn h64_4to8(input: &[u8], secret: &[u8], seed: u64) -> u64
+    requires { (4 ≤ length input.now) × (length input.now ≤ 8) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h64_4to8 input.now secret.now seed }
+{
+    let n = input.len();
+    let c = r32(input, n - 4) | (r32(input, 0) << 32);
+    let v0 = (r64(secret, 8) ^ r64(secret, 16)).wrapping_sub(modified_seed(seed)) ^ c;
+    let v1 = v0 ^ v0.rotate_left(49) ^ v0.rotate_left(24);
+    let v2 = v1.wrapping_mul(PRIME_MX2);
+    let v3 = v2 ^ (v2 >> 35).wrapping_add(n as u64);
+    let v4 = v3.wrapping_mul(PRIME_MX2);
+    v4 ^ (v4 >> 28)
+}
+
+#[inline(always)]
+fn h128_4to8(input: &[u8], secret: &[u8], seed: u64) -> u128
+    requires { (4 ≤ length input.now) × (length input.now ≤ 8) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h128_4to8 input.now secret.now seed }
+{
+    let n = input.len();
+    let c = r32(input, 0) | (r32(input, n - 4) << 32);
+    let v = (r64(secret, 16) ^ r64(secret, 24)).wrapping_add(modified_seed(seed)) ^ c;
+    let (low, high) = mul128(v, PRIME64_1.wrapping_add((n as u64) << 2));
+    let high = high.wrapping_add(low << 1);
+    let l1 = low ^ (high >> 3);
+    let l2 = l1 ^ (l1 >> 35);
+    let l3 = l2.wrapping_mul(PRIME_MX2);
+    to128(l3 ^ (l3 >> 28), avalanche(high))
+}
+
+#[inline(always)]
+fn h64_9to16(input: &[u8], secret: &[u8], seed: u64) -> u64
+    requires { (9 ≤ length input.now) × (length input.now ≤ 16) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h64_9to16 input.now secret.now seed }
+{
+    let n = input.len();
+    let low = (r64(secret, 24) ^ r64(secret, 32)).wrapping_add(seed) ^ r64(input, 0);
+    let high = (r64(secret, 40) ^ r64(secret, 48)).wrapping_sub(seed) ^ r64(input, n - 8);
+    avalanche((n as u64).wrapping_add(bswap64(low)).wrapping_add(high).wrapping_add(fold64(low, high)))
+}
+
+#[inline(always)]
+fn h128_9to16(input: &[u8], secret: &[u8], seed: u64) -> u128
+    requires { (9 ≤ length input.now) × (length input.now ≤ 16) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h128_9to16 input.now secret.now seed }
+{
+    let n = input.len();
+    let first = r64(input, 0);
+    let last = r64(input, n - 8);
+    let val1 = (r64(secret, 32) ^ r64(secret, 40)).wrapping_sub(seed) ^ first ^ last;
+    let val2 = (r64(secret, 48) ^ r64(secret, 56)).wrapping_add(seed) ^ last;
+    let (m_low, m_high) = mul128(val1, PRIME64_1);
+    let low = m_low.wrapping_add(((n - 1) as u64) << 54);
+    let high = m_high.wrapping_add((val2 >> 32) << 32).wrapping_add((val2 % 0x1_0000_0000).wrapping_mul(PRIME32_2));
+    let low2 = low ^ bswap64(high);
+    let (r_low, r_high) = mul128(low2, PRIME64_2);
+    to128(avalanche(r_low), avalanche(r_high.wrapping_add(high.wrapping_mul(PRIME64_2))))
+}
+
+#[inline(always)]
+pub(crate) fn h64_0to16(input: &[u8], secret: &[u8], seed: u64) -> u64
+    requires { (length input.now ≤ 16) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h64_0to16 input.now secret.now seed }
+{
+    let n = input.len();
+    if n > 8 {
+        h64_9to16(input, secret, seed)
+    } else if n >= 4 {
+        h64_4to8(input, secret, seed)
+    } else if n > 0 {
+        h64_1to3(input, secret, seed)
+    } else {
+        h64_empty(secret, seed)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn h128_0to16(input: &[u8], secret: &[u8], seed: u64) -> u128
+    requires { (length input.now ≤ 16) × (136 ≤ length secret.now) }
+    ensures { result ≡ specs.h128_0to16 input.now secret.now seed }
+{
+    let n = input.len();
+    if n > 8 {
+        h128_9to16(input, secret, seed)
+    } else if n >= 4 {
+        h128_4to8(input, secret, seed)
+    } else if n > 0 {
+        h128_1to3(input, secret, seed)
+    } else {
+        h128_empty(secret, seed)
+    }
+}

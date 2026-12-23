@@ -1,0 +1,16 @@
+-- Copyright 2026 The xxhash-rust-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Facts on bytes and words.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleGenerated.Prelude use Some
+from native.List use get_elem?, get_or
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- The element that indexing finds
+pub got : (l : List ℕ) (i v : ℕ) → get_elem? l i ≡ Some v → v ≡ get_or l i 0
+got [] i v found = grind
+got (x ∷ l) zero v found = grind
+got (x ∷ l) (suc i) v found = got l i v found
